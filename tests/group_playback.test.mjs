@@ -82,6 +82,7 @@ async function fixture(run, config = {}) {
   };
   try {
     await run({ client, clients, service, group, configs, requests, logs, delay, advance, setFetch: fn => { fetcher = fn; } });
+    await flush();
     assert.equal(client.ubusQueues.size, 0, 'all device queues drain');
     assert.equal(timers.size, 0, 'no unowned timers remain');
   } finally {
@@ -98,10 +99,12 @@ for (const hardware of ['LX06', 'OH2P', 'L15A']) {
     await fixture(async h => {
       h.service.getDeviceIdentity = async () => ({ hardware });
       assert.equal(await h.service.playURL('account', hardware, url, metadata), true);
-      assert.deepEqual(actions(h.requests), ['player_play_music']);
+      await flush();
+      assert.deepEqual(actions(h.requests), ['player_play_music', 'player_set_loop']);
       const music = JSON.parse(h.requests[0].message.music);
       assert.equal(music.play_behavior, 'REPLACE_ALL');
       assert.equal(music.payload.audio_items[0].stream.url, url);
+      assert.deepEqual(h.requests[1].message, { media: 'common', type: 2 });
     });
   });
 }
@@ -162,7 +165,11 @@ test('LX06 + OH2P playlist starts together after twenty minutes idle despite a s
         assert.equal(manager.state, 'playing');
         manager.cleanup();
       }
-      assert.deepEqual(actions(h.requests), Array(4).fill('player_play_music'));
+      await flush();
+      assert.deepEqual(actions(h.requests), [
+        'player_play_music', 'player_play_music', 'player_set_loop', 'player_set_loop',
+        'player_play_music', 'player_play_music', 'player_set_loop', 'player_set_loop',
+      ]);
     } finally { manager.cleanup(); }
   });
 });
@@ -204,7 +211,8 @@ for (const kind of ['identity', 'lyrics', 'pre-stop', 'inflight status']) {
       assert.equal(plays[0].at, 101800);
       assert.equal(plays[0].method, kind === 'pre-stop' ? 'player_play_url' : 'player_play_music');
       assert.equal(plays[1].method, 'player_play_music');
-      if (kind === 'pre-stop') assert.deepEqual(actions(h.requests), ['pause', 'stop', 'player_play_url', 'player_play_music']);
+      await flush();
+      if (kind === 'pre-stop') assert.deepEqual(actions(h.requests), ['pause', 'stop', 'player_play_url', 'player_play_music', 'player_set_loop']);
     }, { touchscreen_lyrics_enabled: kind === 'lyrics', music_api_model_disabled: kind === 'pre-stop' ? ['LX06'] : [] });
   });
 }
@@ -347,5 +355,30 @@ test('duplicate members occupy the device queue once and retain result positions
   await fixture(async h => {
     assert.deepEqual(await h.service.playURLs([targets[0], targets[0], targets[1]], url), [true, true, true]);
     assert.deepEqual(h.requests.filter(isPlay).map(r => r.device), ['LX06', 'OH2P']);
+  });
+});
+
+test('player_set_loop failure does not fail playByMusicURL and stale loop reset is skipped', async () => {
+  await fixture(async h => {
+    h.setFetch(async r => {
+      if (r.method === 'player_set_loop') throw new Error('unsupported');
+      return response();
+    });
+    assert.equal(await h.service.playURL('account', 'LX06', url, metadata), true);
+    await flush();
+    assert.deepEqual(actions(h.requests), ['player_play_music', 'player_set_loop']);
+  });
+
+  await fixture(async h => {
+    let active = true;
+    const playAck = deferred();
+    h.setFetch(r => r.method === 'player_play_music' ? playAck.promise : response());
+    const pending = h.service.playURL('account', 'LX06', url, metadata, () => active);
+    await flush();
+    active = false;
+    playAck.resolve(response());
+    assert.equal(await pending, true);
+    await flush();
+    assert.deepEqual(actions(h.requests), ['player_play_music']);
   });
 });

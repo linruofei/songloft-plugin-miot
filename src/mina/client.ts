@@ -28,6 +28,8 @@ const MUSIC_CP_ID = '355454500';
 
 /** player_get_play_status 的 status 值：正在播放 */
 const PLAY_STATUS_PLAYING = 1;
+/** 顺序播放（播完即停），避免 player_play_music 单曲列表播完自动重播开头 */
+const PLAY_LOOP_TYPE_ORDER = 2;
 /** 暂停后回读设备状态的次数（全部仍为 playing 才判定 pause 未生效） */
 const PAUSE_VERIFY_ATTEMPTS = 2;
 /** 每次回读前的等待时间（ms），给设备状态上报留缓冲 */
@@ -440,7 +442,38 @@ export class MinaHTTPClient {
 
     const result = await this.ubusRequest(deviceId, 'player_play_music', 'mediaplayer', message, logLabel, current);
     const ok = this.isDeviceResultOK(result, 'player_play_music');
+    if (ok) {
+      this.disableAutoLoop(deviceId, current);
+    }
     return ok;
+  }
+
+  /**
+   * player_play_music（REPLACE_ALL）会把部分设备（如 L05B）的 loop_type 重置为列表循环，
+   * 导致单曲列表播完后自动重拉同一 URL 并重播 1-2 秒。起播成功后异步设为顺序播放（type=2），
+   * 失败静默忽略，不阻塞播放也不覆盖后续控制操作。
+   */
+  private disableAutoLoop(deviceId: string, isCurrent?: () => boolean): void {
+    const query = this.getStatusQuery(deviceId);
+    const revision = query.revision;
+    void this.enqueueUbus(deviceId, false, async () => {
+      if (isCurrent?.() === false || this.getStatusQuery(deviceId).revision !== revision) {
+        return null;
+      }
+      try {
+        await this.doUbusRequest(
+          deviceId,
+          'player_set_loop',
+          'mediaplayer',
+          { media: 'common', type: PLAY_LOOP_TYPE_ORDER },
+          isDebugLog() ? 'play-loop:order' : '',
+          isCurrent,
+        );
+      } catch {
+        // 部分设备/固件可能不支持 player_set_loop，忽略失败保持播放不受影响
+      }
+      return null;
+    });
   }
 
   /**
