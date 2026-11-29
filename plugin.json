@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/songloft-org/plugin-toolchain/main/schemas/plugin.schema.json",
   "name": "智能音箱 RF",
-  "version": "2026.11.29.1925",
+  "version": "2026.11.29.2051",
   "description": "通过 MIoT 协议把歌曲投放到智能音箱设备",
   "author": "Songloft Team",
   "homepage": "https://github.com/linruofei/songloft-plugin-miot",
@@ -32,7 +32,7 @@
     "/mina/stop"
   ],
   "updateUrl": "https://hermes.lrf887.de5.net/static/plugins/miot-rf/plugin.json",
-  "download_url": "https://github.com/linruofei/songloft-plugin-miot/releases/download/v2026.11.29.1925/miot-rf.jsplugin.zip",
+  "download_url": "https://github.com/linruofei/songloft-plugin-miot/releases/download/v2026.11.29.2051/miot-rf.jsplugin.zip",
   "entryHash": "6033175616fb1ddaa164e980b1c7ec5b0ecb400e52472d1b99d5c78168e61d39",
   "zipHash": "92d3fa73db04a8cbbdfe428bc740dc98ea2b0f2959b8ad58e9744cbe09e6e6ba",
   "releaseSource": "70750fea5dc824779c0da7ccf4357abf11398b6e",
