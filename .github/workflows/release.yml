@@ -99,13 +99,11 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # 前端（Lynx）要求 node >=22.14.0，测试用 --experimental-strip-types 也依赖 22。
+          node-version: 22
 
       - name: Install dependencies
         run: npm ci
-
-      - name: Build frontend
-        run: cd frontend && npm install && npx vite build
 
       - name: Resolve version
         id: version
@@ -130,18 +128,10 @@ jobs:
             }
           "
 
-      - name: Inject Tracely config and plugin version
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          sed -i "s|appId: ''|appId: '$TRACELY_APP_ID'|" static/js/app.js
-          sed -i "s|appSecret: ''|appSecret: '$TRACELY_APP_SECRET'|" static/js/app.js
-          sed -i "s|host: ''|host: '$TRACELY_HOST'|" static/js/app.js
-          sed -i "s|const PLUGIN_VERSION = '.*'|const PLUGIN_VERSION = '${VERSION}'|" static/js/app.js
-        env:
-          TRACELY_APP_ID: ${{ secrets.TRACELY_APP_ID }}
-          TRACELY_APP_SECRET: ${{ secrets.TRACELY_APP_SECRET }}
-          TRACELY_HOST: ${{ secrets.TRACELY_HOST }}
-
+      # 前端已迁移到 Lynx：`npm run build`（songloft-plugin build）会自己安装前端依赖、
+      # 构建 Lynx/Web 双产物并拷进 static/，所以旧 Vue 时代的 `vite build` 步骤删除；
+      # 该产物里既没有 tracely 配置也没有 static/js/app.js，旧 sed 注入（Tracely 三个
+      # secret + PLUGIN_VERSION）也随之删除。
       - name: Build
         run: npm run build
 
