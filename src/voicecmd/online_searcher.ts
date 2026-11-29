@@ -9,8 +9,9 @@ import { URLBuilder, playbackOptionsOf } from '../player/url_builder';
 import { ConfigManager } from '../config/manager';
 import { IndexingManager } from '../indexing/manager';
 import { GroupCoordinator } from '../group/coordinator';
-import type { ExternalSearchSource, PlayMode } from '../types';
+import type { ExternalSearchSource } from '../types';
 import type { PlaylistManager } from '../player/manager';
+import { isAllSongsPlaylist } from '../player/library_playlist';
 
 // 外部搜索 API 请求体
 interface SearchOneRequest {
@@ -205,7 +206,7 @@ export class OnlineSearcher {
     const timeoutMs = timeoutSec * 1000;
 
     // 立即并发派发所有源；searchOne 内部 catch，绝不 reject
-    const tasks = sources.map((s) => this.searchOne(s, keyword, hint, timeoutMs));
+    const tasks = sources.map((s) => this.searchOne(s, keyword, hint, timeoutMs, config.external_search_no_import));
 
     // 按优先级顺序消费：命中即返回（只等到该源），未命中再看下一个
     for (let i = 0; i < tasks.length; i++) {
@@ -228,6 +229,7 @@ export class OnlineSearcher {
     keyword: string,
     hint: { title: string; artist?: string; duration?: number } | null,
     timeoutMs: number,
+    noImport: boolean,
   ): Promise<OnlineSearchResult | null> {
     const reqBody: SearchOneRequest = {
       keyword,
@@ -265,7 +267,11 @@ export class OnlineSearcher {
           songloft.log.info('[OnlineSearcher] [Diag] Request POST ' + baseUrl + ' body=' + JSON.stringify(body));
           const fetchResp = await fetch(baseUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: authToken },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: authToken,
+              ...(!noImport && { 'X-Songloft-Resolve-Url': 'false' }),
+            },
             body: JSON.stringify(body),
           });
           if (finished) return null;
@@ -330,27 +336,13 @@ export class OnlineSearcher {
           // id=0 只存在于临时队列，不写曲库，也不对它发送已播放/收藏请求。
           return pm.playStandaloneSong({ ...song, id: 0, url: pushUrl, type: 'remote', duration: song.duration || 0 } as any, indexingManager);
         }
-        const played = await minaService.playURL(accountId, deviceId, pushUrl, {
+        const played = await (this.groupCoordinator || minaService).playURL(accountId, deviceId, pushUrl, {
           title: song.title,
           artist: song.artist,
         });
         if (!played) {
           songloft.log.error('[OnlineSearcher] No-import: failed to push URL to device: ' + pushUrl);
           return false;
-        }
-        // 分组同步：让组内其他成员播放同一 URL
-        await this.groupCoordinator?.fanOutPlayURL(accountId, deviceId, pushUrl, {
-          title: song.title,
-          artist: song.artist,
-        });
-        if (pm) {
-          pm.setDirectPlayingSong({
-            title: song.title,
-            artist: song.artist,
-            album: song.album,
-            duration: song.duration,
-            cover_url: song.cover_url,
-          }, pushUrl);
         }
         songloft.log.info('[OnlineSearcher] Playing online song (no-import)' + (transcoded ? ' [transcoded]' : '') + ': ' + song.title + ' - ' + song.artist + ' url=' + pushUrl);
         return true;
@@ -370,9 +362,9 @@ export class OnlineSearcher {
     let appendedPlaylistId: number | undefined;
     if (pid) {
       const pidNum = Number(pid);
-      if (pidNum === -100) {
-        // -100 是虚拟「全部」歌单，歌曲入库即天然属于全部歌曲，无需向数据库写歌单关联
-        appendedPlaylistId = -100;
+      if (isAllSongsPlaylist(pidNum)) {
+        // 虚拟「全部歌曲」歌单无需向数据库写歌单关联，歌曲入库即天然属于全部歌曲
+        appendedPlaylistId = pidNum;
       } else {
         try {
           const plToken = await songloft.plugin.getToken();
@@ -391,16 +383,7 @@ export class OnlineSearcher {
     // 开始，播完后由 PlaylistManager 的切歌定时器自动续播歌单其余歌曲。
     // （直接 playURL 单曲推送不会注册切歌定时器，播完即停，见 issue #53）
     if (pm && appendedPlaylistId !== undefined) {
-      let playMode: PlayMode = 'order';
-      try {
-        const devices = await this.configManager.getDevices(accountId);
-        const devCfg = devices.find((d) => d.device_id === deviceId);
-        if (devCfg && devCfg.play_mode) playMode = devCfg.play_mode as PlayMode;
-      } catch (e) {
-        songloft.log.warn('[OnlineSearcher] Failed to read play mode, fallback to order: ' + String(e));
-      }
-
-      const ok = await pm.playPlaylistFromSong(appendedPlaylistId, imported.id, playMode);
+      const ok = await pm.playPlaylistFromSong(appendedPlaylistId, imported.id);
       if (ok) {
         // 增量把这首独立远程歌曲加入内存索引，避免为一首歌重建全部歌单缓存。
         if (indexingManager) {
@@ -439,40 +422,13 @@ export class OnlineSearcher {
     // 推送 URL 到音箱（传「歌名-歌手」供触屏歌词模式匹配曲库）
     const songName = song.artist ? `${song.title}-${song.artist}` : song.title;
     songloft.log.info('[OnlineSearcher] [Diag] Push to device: songName="' + songName + '" importedUrl="' + imported.url + '" playUrl="' + playUrl + '"');
-    const played = await minaService.playURL(accountId, deviceId, playUrl, {
+    const played = await (this.groupCoordinator || minaService).playURL(accountId, deviceId, playUrl, {
       title: song.title,
       artist: song.artist,
     });
     if (!played) {
       songloft.log.error('[OnlineSearcher] Failed to push URL to device: ' + playUrl);
       return false;
-    }
-
-    // 分组同步：让组内其他成员播放同一 URL
-    await this.groupCoordinator?.fanOutPlayURL(accountId, deviceId, playUrl, {
-      title: song.title,
-      artist: song.artist,
-    });
-
-    if (pm) {
-      // 入库但未挂载到特定歌单：同步单曲状态，但保留设备原有的播放模式（如 loop/random/order）
-      let playMode: PlayMode = 'order';
-      try {
-        const devices = await this.configManager.getDevices(accountId);
-        const devCfg = devices.find((d) => d.device_id === deviceId);
-        if (devCfg && devCfg.play_mode) playMode = devCfg.play_mode as PlayMode;
-      } catch (e) {
-        songloft.log.warn('[OnlineSearcher] Failed to read play mode for imported standalone song: ' + String(e));
-      }
-
-      pm.setDirectPlayingSong({
-        id: imported.id,
-        title: song.title,
-        artist: song.artist,
-        album: song.album,
-        duration: song.duration,
-        cover_url: song.cover_url,
-      }, playUrl, playMode);
     }
 
     // 增量把这首独立远程歌曲加入内存索引，避免为一首歌重建全部歌单缓存。

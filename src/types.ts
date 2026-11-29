@@ -55,10 +55,10 @@ export interface DeviceConfig {
   resume_seek_offset_sec?: number; // 当时那条流从歌曲第几秒开始；设备上报的流内偏移要加它才是曲内位置
 }
 
-// ===== 歌单播放进度（每设备 × 每歌单）=====
+// ===== 歌单播放进度（每播放范围 × 每歌单）=====
 
 /**
- * 某台设备在某个歌单里最后播到哪一首。
+ * 当前播放范围在某个歌单里最后播到哪一首。
  *
  * 上面 DeviceConfig 的 `playlist_id` / `current_song_index` 只有**一个槽位**，表达的是
  * 「这台设备最后活跃的是哪个歌单」，是热重载续播（`resumeAfterReload`）的依据；切一次歌单
@@ -70,10 +70,11 @@ export interface PlaylistProgress {
   song_id: number;       // 主键：按 ID 定位，歌单排序变化/增删歌之后仍准（同 #59 / #420 的教训）
   song_index: number;    // 兜底提示：song_id 已不在歌单里时退回这个下标
   position_sec: number;  // 该歌曲内的位置（秒）。当前只记录不消费，续播一律从这首歌开头开始
-  updated_at: number;    // Date.now()，超出每设备条数上限时按它淘汰最久没播的歌单
+  play_mode?: PlayMode;  // 该设备上次用于此歌单的模式
+  updated_at: number;    // Date.now()，超出范围条数上限时按它淘汰最久没播的歌单
 }
 
-/** 歌单进度表：scopeKey（'<accountId>:<deviceId>'）-> 该设备各歌单的进度 */
+/** 歌单进度表：设备键或 progress:<groupId> -> 各歌单的进度 */
 export type PlaylistProgressStore = Record<string, PlaylistProgress[]>;
 
 // ===== Token信息 =====
@@ -129,6 +130,15 @@ export interface DeviceGroup {
   updated_at: string;
 }
 
+/** 播放进度共享组（独立于设备投放组） */
+export interface ProgressGroup {
+  id: string;
+  name: string;
+  members: DeviceTargetRef[];
+  created_at: string;
+  updated_at: string;
+}
+
 // ===== 配置 =====
 
 /** 搜歌优先级策略 */
@@ -179,6 +189,7 @@ export interface PluginConfig {
   external_search_timeout: number;     // 外部搜索超时（秒），默认 6
   external_search_no_import: boolean;   // 不入库直接播放：命中直链型结果时直接把原始 URL 推给音箱，不写入曲库（临时链接友好）
   search_priority: SearchPriority;     // 搜歌优先级策略
+  song_match_threshold: number; // 歌曲候选最低匹配分，0..100，默认 70
   music_api_model_disabled?: string[]; // 显式禁用 Music API 的型号（覆盖内置默认清单）
   indicator_light_enabled?: boolean;
   default_cover_id?: string;
@@ -256,7 +267,7 @@ export interface TaskParams {
   song_name?: string;      // 用于 play_playlist_from 指定起始歌曲
   song_id?: number;        // 用于 play_playlist_from 按 ID 指定起始歌曲（前端选择器产出）
   start_position?: StartPosition; // 用于 play_playlist 指定起始位置,缺省=first
-  play_mode?: string;      // 空串表示「跟随上次」(沿用设备持久化的播放模式)
+  play_mode?: string;      // 空串表示「跟随上次」，由播放管理器按设备与歌单决定
   volume?: number;         // 对 set_volume：目标音量；对 play_playlist(_from)：播放前预设音量，缺省=不改
   stop_after_minutes?: number; // 仅 play_playlist(_from) 生效：播放成功后 N 分钟自动停止；缺省=不启用
 }
@@ -353,6 +364,7 @@ export interface ConversationMessage {
   device_id: string;
   device_name: string;
   message: AskMessage;
+  routing_trace?: string[];
 }
 
 // ===== 播放状态 =====

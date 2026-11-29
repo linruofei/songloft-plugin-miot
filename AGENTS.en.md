@@ -7,7 +7,7 @@ This is the development entry point for `songloft-org/songloft-plugin-miot`, cov
 - This is a separate Git repository, located at `plugins/src/songloft-plugin-miot/` in the parent workspace. Commit to this repository's `main`.
 - Maintain plugin business and troubleshooting knowledge here. Shared host capabilities, the Go backend, and cross-repository conventions belong in the [parent AGENTS.md](https://github.com/songloft-org/songloft/blob/main/AGENTS.en.md).
 - `src/player/manager.ts` owns playback state, automatic transitions, and grouped targets; `src/handlers/playlist.ts` merges HTTP/WS status; `src/playback/voice_resume.ts` restores playback after voice interruptions; `src/mina/client.ts` handles cloud device requests, shared samples, and backoff.
-- `frontend/` is a Vue + TypeScript interface built into `static/`. `plugin.json` defines the manifest; the final `dist/miot.jsplugin.zip` includes QuickJS bytecode.
+- `frontend/` is a ReactLynx + TypeScript interface. `plugin.json` defines the manifest; the final `dist/miot.jsplugin.zip` includes QuickJS bytecode. Since toolchain 2.22.0, `static/index.html` with the bundle content version is generated automatically; the icon and Material Icons license copy in `static/` are tracked static files.
 - Keep this file and `AGENTS.md` synchronized in content and structure. Use Conventional Commits, prefer Chinese descriptions, and omit `Co-Authored-By`.
 - Commit messages may use `#124` for local issues; parent issues require the full reference, such as `songloft-org/songloft#495`. Commit the subrepository before updating its pointer in the parent; the server and plugin upgrade independently.
 
@@ -32,7 +32,7 @@ npm run build
 npm run validate
 ```
 
-The Node 22 type-stripping flag is required for tests that import TS directly. Building first generates dictionaries/holiday data, then builds the frontend, packages assets, and compiles QuickJS bytecode. `static/` and `dist/` are ignored build outputs. For frontend changes, also run `npm run typecheck && npm run build && npm test` in `frontend/`. Changes involving host playback APIs, Range, or timers require the related Go regressions and `make check` in the parent.
+The Node 22 type-stripping flag is required for tests that import TS directly. Building first generates dictionaries/holiday data, then builds the frontend, packages assets, and compiles QuickJS bytecode. `static/index.html` and `dist/` are ignored build outputs. For frontend changes, also run `npm run typecheck && npm run build && npm test` in `frontend/`. Changes involving host playback APIs, Range, or timers require the related Go regressions and `make check` in the parent.
 
 ## Lessons from public host APIs
 
@@ -42,6 +42,8 @@ The Node 22 type-stripping flag is required for tests that import TS directly. B
 
 ## Plugin conventions for server playback APIs
 
+- To transcode a station to MP3, send `/play.mp3` directly to the speaker with `access_token` as the sole query parameter. This feature requires a host that provides the route and handles reconnection.
+- In song playback URLs sent to speakers for the configured host, put `access_token` first and delimit round-trippable playback options with `%20`. Both MiNA APIs share this step. External and signed links keep their original queries.
 - Volume normalization: the `volume_normalize` setting makes `URLBuilder.buildSongURL` append `normalize=1&format=mp3`. Prewarming the next track must use the same transcode parameters.
 - For no-import direct links whose format is unsupported by the speaker, such as webm/opus, use the parent's `/api/v1/proxy/transcode` endpoint (`songloft-org/songloft#394`). Place the token first in the query string to avoid firmware mishandling `&`.
 - A countdown started when pushing the URL includes cold download/transcode time as listening time. Plugin #61 observed first-byte waits of `dur_ms=22392/24348/22381`: the first 20-odd seconds were blank and the tail was cut early. The server uses live streams and prewarming; the plugin still needs measured device progress for calibration. Download completion is not playback completion.
@@ -173,7 +175,7 @@ The Node 22 type-stripping flag is required for tests that import TS directly. B
 | Parent #404, plugin #60/#87/#88/#95 | Resume after long pauses with remaining time, seek/speed/offset intact; counter resets must not overwrite the interruption anchor | `player_failures`, `player_status` |
 | Parent #264/#437 | Keep probing unknown durations without inventing an end limit; discovering device duration restores the regular timer | `player_transition`, backend seek tests |
 | Plugin #98 | A cloud acknowledgment timeout does not prove failed playback; retain false-failure verification, retry backoff, and external recovery | `player_failures`, `mina_status` |
-| Parent #466/#494, plugin #114 | Failure markers expire; all failed candidates still get a retry; natural completion neither blacklists tracks nor emits single-track TTS that interrupts the next URL | `player_failures`, frontend failure-marker tests |
+| Parent #466/#494, plugin #114/#145 | Automatic transitions and prefetch skip tracks on cooldown. Single-track repeat advances on landing failure, and the circuit breaker counts distinct tracks. Report natural completion as finish and landing failure as skip. Keep skips silent and stop with a prompt when no eligible track remains. | `player_failures`, frontend failure-marker tests |
 | Parent #408/#449, plugin #103 | Distinguish external stops from incorrect status reports using progress evidence; old tasks cannot push tracks after new controls or DLNA takeover | `player_failures`, `player_status` |
 | Parent #500/#503/#514 | Share queries per device, back off on failure, prioritize controls; expired handles and late results cannot clear replacement timers | `mina_status`, `player_transition`, host timer tests |
 | Plugin #124 recurrence / MIOT-013 | A tail idle sample must not drop the rewind baseline; an in-stream reset five seconds after `status=2` still advances immediately instead of waiting out the thirty-second grace | `player_transition` |
@@ -181,3 +183,7 @@ The Node 22 type-stripping flag is required for tests that import TS directly. B
 
 Keep this matrix synchronized with the Chinese version. Named plugin tests use `tests/<name>.test.mjs`.
 The parent server and plugin upgrade independently; acceptance records must include both versions and the commits actually installed.
+
+## Lynx frontend contract
+
+Native JSX lives in `frontend/src/App.tsx` and `views/`; `page-state.tsx` adapts observable domain actions to React lifecycles. Use `ui/native.tsx` primitives, never browser globals. Native text drafts must not echo stale background renders into focused editors. Socket ownership, authentication, external URLs and back handling belong to the host. Run frontend typecheck/tests, dual build, and the Docker browser matrix/interaction/player scripts described in [verification](docs/en/lynx-migration.md).

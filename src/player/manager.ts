@@ -4,12 +4,13 @@
 
 /// <reference types="@songloft/plugin-sdk" />
 
-import { ConfigManager, playlistProgressScope } from '../config/manager';
+import { ConfigManager, playlistProgressScope, progressGroupScope } from '../config/manager';
 import { MinaService } from '../service/service';
 import { URLBuilder, playbackOptionsOf, playbackOptionsFromConfig } from './url_builder';
 import { hasLostDeviceMedia, isDeviceIdle, isDeviceStatusKnown } from '../playback/device_state';
 import { getHostBaseUrl, callHostAPI } from '../utils/http';
 import { isDebugLog } from '../utils/debug';
+import { ALL_SONGS_PLAYLIST_NAME, isAllSongsPlaylist, loadAllSongs } from './library_playlist';
 import type { PlayState, PlayMode, PlayerStatus, DeviceTargetRef, DeviceGroup } from '../types';
 
 /** 分配临时歌单唯一负数 ID（每个设备/歌手各一个，互不冲突） */
@@ -54,9 +55,6 @@ const EXTERNAL_STOP_CONFIRM_COUNT = 2;
  * 真实外部停止的确认要多等两轮（#408 那类「关机后又自动播放」就有机会复发）。
  */
 const EXTERNAL_STOP_POSITION_ADVANCE_MIN_SEC = 5;
-
-/** 全部歌曲虚拟歌单 ID（定义为 -100，避免与临时歌单冲突） */
-export const ALL_SONGS_PLAYLIST_ID = -100;
 
 /**
  * 外部恢复探测参数（songloft-org/songloft-plugin-miot#95）。
@@ -243,10 +241,24 @@ const LANDING_EARLY_STOP_SEC = 15;
 const LANDING_CIRCUIT_BREAK_TTS_TEXT = '当前多首歌曲无法播放，请稍后再试';
 /** 电台/单曲播放起播失败 TTS 文案（无「下一首」可跳，直接停播） */
 const LANDING_TERMINAL_FAILURE_TTS_TEXT = '当前歌曲暂时无法播放，请稍后再试';
+const NO_PLAYABLE_SONG_TTS_TEXT = '没有可播放的歌曲，请稍后再试';
 
-/** 判断 playlistId 是否为临时歌单（排除 ALL_SONGS_PLAYLIST_ID） */
+/** 判断 playlistId 是否为临时歌单 */
 export function isTempPlaylistId(id: number): boolean {
-  return id < 0 && id !== ALL_SONGS_PLAYLIST_ID;
+  return id < 0;
+}
+
+async function progressScopeFor(
+  configManager: { findProgressGroup?: (accountId: string, deviceId: string) => Promise<{ id: string } | null> },
+  accountId: string,
+  deviceId: string,
+): Promise<string> {
+  try {
+    const group = await configManager.findProgressGroup?.(accountId, deviceId);
+    return group ? progressGroupScope(group.id) : playlistProgressScope(accountId, deviceId);
+  } catch {
+    return playlistProgressScope(accountId, deviceId);
+  }
 }
 
 /**
@@ -264,15 +276,17 @@ export async function resolvePlaylistResumeStart(
   configManager: ConfigManager,
   primary: DeviceTargetRef,
   playlistId: number,
-): Promise<{ songId: number; songIndex: number } | null> {
+): Promise<{ songId: number; songIndex: number; positionSec: number } | null> {
   if (!playlistId || playlistId <= 0) return null;
   try {
-    const progress = await configManager.getPlaylistProgress(
-      playlistProgressScope(primary.account_id, primary.device_id),
-      playlistId,
-    );
+    const scope = await progressScopeFor(configManager, primary.account_id, primary.device_id);
+    const progress = await configManager.getPlaylistProgress(scope, playlistId);
     if (progress) {
-      return { songId: progress.song_id, songIndex: Math.max(0, progress.song_index || 0) };
+      return {
+        songId: progress.song_id,
+        songIndex: Math.max(0, progress.song_index || 0),
+        positionSec: Math.max(0, progress.position_sec || 0),
+      };
     }
     const devices = await configManager.getDevices(primary.account_id);
     const devCfg = devices.find(d => d.device_id === primary.device_id);
@@ -280,7 +294,7 @@ export async function resolvePlaylistResumeStart(
       const songId = devCfg.resume_song_id || 0;
       const songIndex = Math.max(0, devCfg.current_song_index || 0);
       if (songId > 0 || songIndex > 0) {
-        return { songId, songIndex };
+        return { songId, songIndex, positionSec: Math.max(0, devCfg.resume_position_sec || 0) };
       }
     }
   } catch (e) {
@@ -290,7 +304,7 @@ export async function resolvePlaylistResumeStart(
 }
 
 /** 统一播放模式，并兼容旧版 Web 前端曾写入的别名。 */
-export function normalizePlayMode(mode: unknown, fallback: PlayMode = 'order'): PlayMode {
+export function parsePlayMode(mode: unknown): PlayMode | undefined {
   switch (String(mode || '')) {
     case 'order':
       return 'order';
@@ -307,9 +321,11 @@ export function normalizePlayMode(mode: unknown, fallback: PlayMode = 'order'): 
     case 'random':
     case 'shuffle':
       return 'random';
-    default:
-      return fallback;
   }
+}
+
+export function normalizePlayMode(mode: unknown, fallback: PlayMode = 'order'): PlayMode {
+  return parsePlayMode(mode) ?? fallback;
 }
 
 // ===== 歌曲类型 =====
@@ -324,15 +340,15 @@ interface Song {
   duration: number;   // 秒
   file_path: string;
   url: string;
-  cover_path: string;
+  cover_path?: string;
   cover_url: string;
-  lyric_url: string;  // 歌词URL（后端统一端点）
+  lyric_url?: string;  // 歌词URL（后端统一端点）
   file_size: number;
   format: string;
   bit_rate: number;
   sample_rate: number;
   is_live: boolean;
-  cache_hash: string;
+  cache_hash?: string;
 }
 
 /** 宿主API歌单歌曲响应 */
@@ -414,7 +430,8 @@ export class PlaylistManager {
   private streamPositionObserved: boolean = false;
   private blindIdleNoticeLogged: boolean = false; // 当前流已记录过「全零 idle，忽略外停探测」
   private landingVerifyTimer: any = null; // 定时器ID（起播确认探测，见 LANDING_VERIFY_* 常量）
-  private landingFailureCount: number = 0; // 连续起播失败次数（#466 熔断），任何一次确认成功即清零
+  private landingStreamProbe: Promise<boolean | null> | null = null;
+  private readonly landingFailedSongs = new Set<number | string>(); // 连续起播失败的不同歌曲，确认成功即清空
   private unplayableSongs = new Map<number, { reason: SongFailureReason; expiresAt: number }>();
   // 每首歌只接受最新预取的结果；起播、成功确认和手动清除会作废旧请求。
   private prefetchRequests = new Map<number, object>();
@@ -560,124 +577,75 @@ export class PlaylistManager {
     this.announceOnSongChange = enabled;
   }
 
-  /**
-   * 播放歌单
-   * @param playlistId - 歌单ID
-   * @param startIndex - 起始歌曲索引（默认0）
-   * @param mode - 播放模式（默认order）
-   * @param opts.randomStart - 忽略 startIndex，加载歌单后随机挑一首作为起点
-   * @returns 是否成功
-   */
-  async play(playlistId: number, startIndex?: number, mode?: PlayMode, opts?: { randomStart?: boolean; isCurrent?: () => boolean }): Promise<boolean> {
-    if (opts?.isCurrent?.() === false) return false;
+  /** 播放歌单；randomStart 只选择起点。 */
+  async play(playlistId: number, startIndex?: number, mode?: PlayMode, opts?: { randomStart?: boolean; seekSeconds?: number; isCurrent?: () => boolean }): Promise<boolean> {
+    return this.startPlaylist(playlistId, { startIndex, mode, ...opts });
+  }
+
+  /** 优先用歌曲 ID 定位，找不到时退回指定下标或第一首。 */
+  async playPlaylistFromSong(playlistId: number, songId: number, mode?: PlayMode, fallbackIndex?: number, isCurrent?: () => boolean, seekSeconds?: number): Promise<boolean> {
+    return this.startPlaylist(playlistId, { songId, startIndex: fallbackIndex, mode, isCurrent, seekSeconds });
+  }
+
+  private async startPlaylist(playlistId: number, options: {
+    startIndex?: number;
+    songId?: number;
+    mode?: PlayMode;
+    randomStart?: boolean;
+    seekSeconds?: number;
+    isCurrent?: () => boolean;
+  }): Promise<boolean> {
+    if (options.isCurrent?.() === false) return false;
     this.endExternalPlayback();
-    // 立即停止定时器和重置状态，防止 loadPlaylistSongs 期间旧定时器触发 onSongFinished
     this.stopCheckTimer();
     this.state = 'idle';
     this.playStartTimeMs = 0;
     this._lastLoadNotFound = false;
 
-    // 加载歌单歌曲
-    const loaded = await this.loadPlaylistSongs(playlistId, opts?.isCurrent);
-    if (!loaded) {
-      songloft.log.error('[PlaylistManager] play: loadPlaylistSongs returned false, playlistId=' + playlistId);
-      return false;
-    }
+    const generation = this.checkTimerGeneration;
+    const epoch = this.playbackEpoch;
+    const isCurrent = () => options.isCurrent?.() !== false && generation === this.checkTimerGeneration &&
+      epoch === this.playbackEpoch && !this.externalPlayback;
+    const queue = await this.loadPlaylistSongs(playlistId, isCurrent);
+    if (!queue || !isCurrent()) return false;
 
-    if (this.songs.length === 0) {
-      songloft.log.warn('[PlaylistManager] Playlist is empty: ' + playlistId);
-      return false;
-    }
+    const mode = parsePlayMode(options.mode) ?? await this.resolvePlaylistPlayMode(playlistId, queue.audiobook);
+    if (!isCurrent()) return false;
 
-    // 设置播放参数
+    const { songs } = queue;
+    const fallbackIndex = options.startIndex ?? 0;
+    const songIndex = options.songId === undefined ? -1 : songs.findIndex(song => song.id === options.songId);
+    this.songs = songs;
+    this.totalSongs = songs.length;
     this.playlistId = playlistId;
     this.tempPlaylistName = '';
     this.tempArtistQuery = '';
     this.pendingTempArtist = '';
-    if (opts?.randomStart && this.songs.length > 0) {
-      this.currentIndex = Math.floor(Math.random() * this.songs.length);
-    } else {
-      this.currentIndex = (startIndex !== undefined && startIndex >= 0 && startIndex < this.songs.length)
-        ? startIndex : 0;
-    }
-    this.playMode = normalizePlayMode(mode);
+    this.currentIndex = options.randomStart ? Math.floor(Math.random() * songs.length)
+      : songIndex >= 0 ? songIndex
+      : fallbackIndex >= 0 && fallbackIndex < songs.length ? fallbackIndex : 0;
+    this.playMode = mode;
     this.randomPlayed = new Set();
     this.clearPendingNextIndex();
 
-    // 开始播放当前歌曲
-    const ok = await this.playCurrent({ isCurrent: opts?.isCurrent });
-    if (!ok) {
-      songloft.log.error('[PlaylistManager] Failed to play current song');
-      return false;
-    }
+    const ok = await this.playCurrent({ seekSeconds: options.seekSeconds, isCurrent: options.isCurrent });
+    if (!ok || !this.isPlaying() || this.songs !== songs) return false;
 
-    // 持久化播放状态到设备配置
-    await this.persistState();
-
-    songloft.log.info(`[PlaylistManager] Playlist started id=${playlistId} index=${this.currentIndex} mode=${this.playMode} total=${this.songs.length}`);
+    await this.persistState(true);
+    songloft.log.info(`[PlaylistManager] Playlist started id=${playlistId} index=${this.currentIndex} mode=${this.playMode} total=${songs.length}`);
     return true;
   }
 
-  /**
-   * 播放歌单并从指定歌曲 ID 开始播放
-   * 用于外部搜索导入并追加到歌单后，接管为「完整歌单播放」，
-   * 使歌曲播完后由切歌定时器自动续播歌单其余歌曲（issue #53）；
-   * 也用于网页端点列表播放——按歌曲 ID 定位比按下标可靠，前端列表与
-   * 服务端刚拉取的歌单顺序不一致时不会串歌（#59）。
-   * 找不到该歌曲时回退到 fallbackIndex（未传则歌单头部）。
-   * @param playlistId - 歌单ID
-   * @param songId - 起始歌曲ID（通常是刚追加到歌单末尾的那首）
-   * @param mode - 播放模式（默认order）
-   * @param fallbackIndex - 歌单内找不到 songId 时的兜底起始下标
-   * @returns 是否成功
-   */
-  async playPlaylistFromSong(playlistId: number, songId: number, mode?: PlayMode, fallbackIndex?: number, isCurrent?: () => boolean): Promise<boolean> {
-    if (isCurrent?.() === false) return false;
-    this.endExternalPlayback();
-    // 立即停止定时器和重置状态，防止 loadPlaylistSongs 期间旧定时器触发 onSongFinished
-    this.stopCheckTimer();
-    this.state = 'idle';
-    this.playStartTimeMs = 0;
-    this._lastLoadNotFound = false;
-
-    const loaded = await this.loadPlaylistSongs(playlistId, isCurrent);
-    if (!loaded) {
-      songloft.log.error('[PlaylistManager] playPlaylistFromSong: loadPlaylistSongs returned false, playlistId=' + playlistId);
-      return false;
+  private async resolvePlaylistPlayMode(playlistId: number, audiobook: boolean): Promise<PlayMode> {
+    try {
+      const scope = await progressScopeFor(this.configManager, this.accountId, this.deviceId);
+      const progress = await this.configManager.getPlaylistProgress(scope, playlistId);
+      const remembered = parsePlayMode(progress?.play_mode);
+      if (remembered) return remembered;
+    } catch (e) {
+      songloft.log.warn('[PlaylistManager] Failed to read playlist play mode: ' + String(e));
     }
-
-    if (this.songs.length === 0) {
-      songloft.log.warn('[PlaylistManager] Playlist is empty: ' + playlistId);
-      return false;
-    }
-
-    // 定位目标歌曲索引；追加的歌曲通常在末尾，找不到时回退到 fallbackIndex（默认歌单头部）
-    let startIndex = this.songs.findIndex(s => s.id === songId);
-    if (startIndex < 0) {
-      startIndex = (fallbackIndex !== undefined && fallbackIndex >= 0 && fallbackIndex < this.songs.length)
-        ? fallbackIndex : 0;
-      songloft.log.warn(`[PlaylistManager] Song ${songId} not found in playlist ${playlistId}, falling back to index ${startIndex}`);
-    }
-
-    this.playlistId = playlistId;
-    this.tempPlaylistName = '';
-    this.tempArtistQuery = '';
-    this.pendingTempArtist = '';
-    this.currentIndex = startIndex;
-    this.playMode = normalizePlayMode(mode);
-    this.randomPlayed = new Set();
-    this.clearPendingNextIndex();
-
-    const ok = await this.playCurrent({ isCurrent: isCurrent });
-    if (!ok) {
-      songloft.log.error('[PlaylistManager] playPlaylistFromSong: Failed to play current song');
-      return false;
-    }
-
-    await this.persistState();
-
-    songloft.log.info(`[PlaylistManager] Playlist started from song id=${songId} playlistId=${playlistId} index=${startIndex} mode=${this.playMode} total=${this.songs.length}`);
-    return true;
+    return audiobook ? 'order' : this.playMode;
   }
 
   /**
@@ -850,7 +818,14 @@ export class PlaylistManager {
   }
 
   private async stopInternal(pushToDevice: boolean, isCurrent?: () => boolean): Promise<void> {
+    const stoppedPositionSec = this.state === 'playing'
+      ? Math.max(0, this.getPosition())
+      : this.state === 'paused'
+        ? Math.max(0, this.pausedPositionSec)
+        : undefined;
     this.stopCheckTimer();
+    const generation = this.checkTimerGeneration;
+    const stopIsCurrent = () => generation === this.checkTimerGeneration && this.state === 'stopped' && isCurrent?.() !== false;
     this.clearVoiceSuspend();
     this.confirmedTailStream = null;
     this.state = 'stopped';
@@ -860,15 +835,16 @@ export class PlaylistManager {
     this.transitionOffset = 0;
 
     if (pushToDevice) {
-      await this.forEachTarget('stop', t => this.minaService.stopPlay(t.account_id, t.device_id, isCurrent));
+      await this.forEachTarget('stop', t => this.minaService.stopPlay(t.account_id, t.device_id, stopIsCurrent));
     }
+    if (!stopIsCurrent()) return;
 
     songloft.log.info(`[PlaylistManager] Playback stopped pushToDevice=${pushToDevice}`);
 
     // 清掉重载续播锚点：停止之后重载不该再自动出声（#96）
-    await this.persistState();
+    await this.persistState(false, stoppedPositionSec);
 
-    this.startResumePoll();
+    if (stopIsCurrent()) this.startResumePoll();
   }
 
   /**
@@ -973,6 +949,7 @@ export class PlaylistManager {
       this.randomPlayed = new Set();
     }
 
+    const saveProgress = this.persistPlaylistProgress(normalizedMode, true);
     // 持久化到设备配置
     try {
       await this.configManager.updateDevice(this.accountId, this.deviceId, {
@@ -982,6 +959,7 @@ export class PlaylistManager {
       songloft.log.warn('[PlaylistManager] Failed to save play mode: ' + String(e));
     }
 
+    await saveProgress;
     songloft.log.info('[PlaylistManager] Play mode set to ' + normalizedMode);
   }
 
@@ -1023,10 +1001,10 @@ export class PlaylistManager {
       playlist_id: this.playlistId,
       current_index: this.currentIndex,
       current_song: currentSong,
-      position: this.getPosition(),
+      position: this.getInteractionPosition(),
       duration: duration,
       is_playing: this.state === 'playing',
-      playlist_name: this.tempPlaylistName || undefined,
+      playlist_name: isAllSongsPlaylist(this.playlistId) ? ALL_SONGS_PLAYLIST_NAME : this.tempPlaylistName || undefined,
       speed: this.playbackSpeed,
     };
   }
@@ -1083,48 +1061,6 @@ export class PlaylistManager {
   /** 返回该 manager 的固定临时歌单 ID */
   getTempId(): number {
     return this.tempId;
-  }
-
-  /**
-   * 同步外部/临时直推单曲的播放状态到 PlaylistManager，
-   * 确保网页端播放条、WebSocket 状态推送与触屏歌词显示正确的歌曲信息与进度。
-   */
-  setDirectPlayingSong(
-    song: { id?: number; title: string; artist?: string; album?: string; duration?: number; cover_url?: string },
-    pushUrl: string,
-    mode: PlayMode = 'singlePlay',
-  ): void {
-    this.stopCheckTimer();
-    const duration = song.duration && song.duration > 0 ? song.duration : 0;
-    const directSong: Song = {
-      id: song.id || this.tempId,
-      title: song.title,
-      artist: song.artist || '',
-      album: song.album || '',
-      duration: duration,
-      cover_url: song.cover_url || '',
-      url: pushUrl,
-      type: 'remote',
-    } as any;
-    this.songs = [directSong];
-    this.totalSongs = 1;
-    this.playlistId = this.tempId;
-    this.tempPlaylistName = `单曲: ${song.title}`;
-    this.currentIndex = 0;
-    this.playMode = mode;
-    this.state = 'playing';
-    this.hardStopped = false;
-    this.pausedPositionSec = 0;
-    this.streamSeekOffsetSec = 0;
-    this.playbackSpeed = 1;
-    this.playStartTimeMs = Date.now();
-    this.clearPendingNextIndex();
-    this.clearVoiceSuspend();
-
-    if (duration > 0) {
-      this.startCheckTimer(duration);
-    }
-    songloft.log.info(`[PlaylistManager] setDirectPlayingSong synced: "${song.title}" - ${song.artist || ''} duration=${duration} (${mode} mode)`);
   }
 
   /**
@@ -1526,7 +1462,7 @@ export class PlaylistManager {
   private confirmSongPlayback(songId: number): void {
     if (this.getCurrentSong()?.id === songId) this.playbackConfirmed = true;
     this.clearSongFailure(songId);
-    this.landingFailureCount = 0;
+    this.landingFailedSongs.clear();
   }
 
   /** 清除临时失败标记并作废仍在等待的预取；不改变播放、队列或熔断计数。 */
@@ -1651,6 +1587,19 @@ export class PlaylistManager {
     return this.playCurrent({ seekSeconds, skipAnnouncement: true, isCurrent });
   }
 
+  async getSavedPositionForCurrentSong(): Promise<number> {
+    const song = this.getCurrentSong();
+    if (!song || this.playlistId <= 0) return 0;
+    try {
+      const scope = await progressScopeFor(this.configManager, this.accountId, this.deviceId);
+      const progress = await this.configManager.getPlaylistProgress(scope, this.playlistId);
+      return progress?.song_id === song.id ? Math.max(0, progress.position_sec || 0) : 0;
+    } catch (e) {
+      songloft.log.warn('[PlaylistManager] Failed to read saved playback position: ' + String(e));
+      return 0;
+    }
+  }
+
   /** 当前推给设备的流从歌曲第几秒开始（设备上报的 position 需加此值才是曲内绝对位置） */
   getStreamSeekOffsetSec(): number {
     return this.streamSeekOffsetSec;
@@ -1753,15 +1702,24 @@ export class PlaylistManager {
    * 加载歌单歌曲（通过宿主API桥接）
    * 首次返回空时延迟 500ms 重试一次（规避 SQLite WAL 长时间运行后的间歇性空返回）
    */
-  private async loadPlaylistSongs(playlistId: number, taskCurrent?: () => boolean): Promise<boolean> {
-    const generation = this.checkTimerGeneration, epoch = this.playbackEpoch;
-    const isCurrent = () => taskCurrent?.() !== false && generation === this.checkTimerGeneration && epoch === this.playbackEpoch && !this.externalPlayback;
+  private async loadPlaylistSongs(playlistId: number, isCurrent: () => boolean): Promise<{ songs: Song[]; audiobook: boolean } | null> {
+    if (isAllSongsPlaylist(playlistId)) {
+      try {
+        const songs = await loadAllSongs(isCurrent);
+        return isCurrent() && songs.length > 0 ? { songs, audiobook: false } : null;
+      } catch (e) {
+        songloft.log.error('[PlaylistManager] Failed to load all songs: ' + String(e));
+        return null;
+      }
+    }
     // 获取歌单排序偏好
+    let audiobook = false;
     let sortBy = '';
     let sortOrder = '';
     try {
       const pl: any = await songloft.playlists.getById(playlistId);
-      if (pl && pl.sort_by) {
+      audiobook = Array.isArray(pl?.labels) && pl.labels.includes('audiobook');
+      if (pl?.sort_by) {
         sortBy = pl.sort_by;
         sortOrder = pl.sort_order || 'asc';
       }
@@ -1769,65 +1727,54 @@ export class PlaylistManager {
       songloft.log.warn(`[PlaylistManager] loadPlaylistSongs: getById for sort failed playlistId=${playlistId}: ${String(e)}`);
     }
 
-    const attempt = async (retry: boolean): Promise<boolean> => {
+    const attempt = async (retry: boolean): Promise<Song[] | null> => {
       try {
-        let songs: any[];
-        if (playlistId === ALL_SONGS_PLAYLIST_ID) {
-          // 全部歌曲虚拟歌单
-          songs = await songloft.songs.list({ limit: 100000 });
-        } else {
-          songs = await songloft.playlists.getSongs(playlistId, { limit: 100000, sort: sortBy, order: sortOrder } as any);
-        }
+        const songs = await songloft.playlists.getSongs(playlistId, { limit: 100000, sort: sortBy, order: sortOrder } as any);
         const desc = songs ? (Array.isArray(songs) ? String(songs.length) : 'non-array') : 'null';
         songloft.log.info(`[PlaylistManager] loadPlaylistSongs playlistId=${playlistId} sort=${sortBy} order=${sortOrder} returned=${desc}${retry ? ' (retry)' : ''}`);
         if (!songs || !Array.isArray(songs)) {
           songloft.log.error('[PlaylistManager] Bridge returned invalid data for playlist: ' + playlistId);
-          return false;
+          return null;
         }
-        if (isCurrent?.() === false) return false;
-        this.songs = songs as any;
-        this.totalSongs = songs.length;
-        return songs.length > 0;
+        if (!isCurrent()) return null;
+        return songs.length > 0 ? songs : null;
       } catch (e) {
         songloft.log.error(`[PlaylistManager] loadPlaylistSongs exception playlistId=${playlistId}${retry ? ' (retry)' : ''}: ${String(e)}`);
-        return false;
+        return null;
       }
     };
 
-    if (isCurrent?.() === false) return false;
-    const ok = await attempt(false);
-    if (ok) {
-      return true;
-    }
+    if (!isCurrent()) return null;
+    const songs = await attempt(false);
+    if (songs) return { songs, audiobook };
 
-    if (isCurrent?.() === false) return false;
+    if (!isCurrent()) return null;
     songloft.log.warn(`[PlaylistManager] loadPlaylistSongs empty or failed, retrying in 500ms playlistId=${playlistId}`);
     await new Promise(r => setTimeout(r, 500));
-    if (isCurrent?.() === false) return false;
-    const retryOk = await attempt(true);
-    if (retryOk) {
-      return true;
-    }
+    if (!isCurrent()) return null;
+    const retriedSongs = await attempt(true);
+    if (retriedSongs) return { songs: retriedSongs, audiobook };
 
-    if (isCurrent?.() === false) return false;
+    if (!isCurrent()) return null;
     // retry 后仍为空/失败：检测歌单是否真的不存在（扫描后 auto-create 歌单 ID 变化会导致旧 ID 失效）。
     // 区分「歌单不存在(ID 过期)」与「歌单存在但为空」，供上层决定是否刷新索引重试。
     try {
       const pl = await songloft.playlists.getById(playlistId);
-      if (!isCurrent()) return false;
+      if (!isCurrent()) return null;
       if (!pl) {
         this._lastLoadNotFound = true;
         songloft.log.warn(`[PlaylistManager] playlist ${playlistId} not found (stale ID), signaling caller to refresh index`);
         // 歌单真的不在了：顺手删掉它的进度记录，否则表里会攒下一堆永远命中不到的孤儿条目
         // （扫描 auto-create 会让歌单换 ID），把有用的进度挤出上限。
+        const scope = await progressScopeFor(this.configManager, this.accountId, this.deviceId);
         await this.configManager
-          .removePlaylistProgress(playlistProgressScope(this.accountId, this.deviceId), playlistId)
+          .removePlaylistProgress(scope, playlistId)
           .catch(e => songloft.log.warn('[PlaylistManager] Failed to drop stale playlist progress: ' + String(e)));
       }
     } catch (e) {
       songloft.log.warn(`[PlaylistManager] getById check failed playlistId=${playlistId}: ${String(e)}`);
     }
-    return false;
+    return null;
   }
 
   /**
@@ -1965,10 +1912,11 @@ export class PlaylistManager {
 
     // 下发到所有目标设备（分组时为组内全部音箱；传结构化歌曲信息供触屏歌词模式匹配曲库）。
     // 至少一台成功即视为成功；个别成员离线/失败不影响整组继续（自动切歌定时器仍以本机时长驱动）。
-    const ok = await this.forEachTarget('playURL', t => this.minaService.playURL(t.account_id, t.device_id, songURL, {
+    const results = await this.minaService.playURLs(this.targets, songURL, {
       title: song.title,
       artist: song.artist,
-    }, isCurrent));
+    }, isCurrent);
+    const ok = results.some(Boolean);
     if (this.externalPlayback || epoch !== this.playbackEpoch || !isCurrent()) return false;
     // 下发报失败不等于设备没播：3012「远程控制超时」是假失败，指令往往已经生效（#98）。
     // 回读设备核实，确认在播我们的流就按成功走，避免上层重试/跳歌/停摆。
@@ -2140,16 +2088,8 @@ export class PlaylistManager {
   /** 起播失败：标记临时不可播、上报后端并静默跳下一首（#466/#114）。 */
   private failLandingVerify(songIdAtLanding: number, status: number): void {
     songloft.log.warn(`[PlaylistManager] Landing verify failed: status=${status}, treating as unplayable and advancing`);
-    // 记为「不可播放」：避免随机模式下 reserveNextIndex 再次抽中同一首、或用户切回时反复卡住
     this.markSongUnplayable(songIdAtLanding, 'landing');
-    // 上报后端：#466。当前用 played 端点 event=landing_failed；后端后续可据此做临时降权
-    // （例如全歌单播放时把这首放到末尾）。端点存在容错：后端未实现该 event 时忽略即可。
-    if (songIdAtLanding > 0) {
-      callHostAPI('POST', `/api/v1/songs/${songIdAtLanding}/played?source=miot&event=landing_failed`, undefined, { timeoutMs: 3000 }).catch(e => {
-        songloft.log.warn('[PlaylistManager] landing_failed notify failed: ' + String(e));
-      });
-    }
-    this.handleLandingFailure({ tts: true }).catch(e => {
+    this.handleLandingFailure().catch(e => {
       songloft.log.error('[PlaylistManager] handleLandingFailure error: ' + String(e));
     });
   }
@@ -2173,20 +2113,22 @@ export class PlaylistManager {
    * 「设备不上报状态」。只信任明确的 HTTP 错误；超时、外链等无法下结论的情况返回 null，
    * 交给调用方保留播放。
    */
-  private async probeCurrentStreamPlayable(): Promise<boolean | null> {
+  private probeCurrentStreamPlayable(): Promise<boolean | null> {
+    if (this.landingStreamProbe) return this.landingStreamProbe;
     const song = this.getCurrentSong();
-    if (!song || !song.url || song.type === 'radio') return null;
+    if (!song || !song.url || song.type === 'radio') return Promise.resolve(null);
     // 外链由设备直连，宿主的网络路径不代表设备侧可达性，不能据此判失败。
-    if (song.url.startsWith('http://') || song.url.startsWith('https://')) return null;
-    try {
-      await callHostAPI('HEAD', song.url, undefined, { timeoutMs: LANDING_STREAM_PROBE_TIMEOUT_MS });
-      return true;
-    } catch (e) {
+    if (song.url.startsWith('http://') || song.url.startsWith('https://')) return Promise.resolve(null);
+    const probe = callHostAPI('HEAD', song.url, undefined, { timeoutMs: LANDING_STREAM_PROBE_TIMEOUT_MS }).then(() => true, e => {
       const match = /Host API error (\d{3})/.exec(String(e));
       if (!match) return null;
       const status = Number(match[1]);
       return status === 404 || status === 410 || status >= 500 ? false : null;
-    }
+    }).finally(() => {
+      if (this.landingStreamProbe === probe) this.landingStreamProbe = null;
+    });
+    this.landingStreamProbe = probe;
+    return probe;
   }
 
   /**
@@ -2209,47 +2151,47 @@ export class PlaylistManager {
     }
   }
 
-  /**
-   * 起播失败/外部停止极早时的统一处理（#466）：
-   * - 累加连续失败计数；达到熔断阈值 → TTS 提示后 stop（走 startResumePoll 兜底自愈）
-   * - 未达阈值 → TTS「切换下一首」+ advanceToNext；无下一首 → TTS「稍后再试」后 stop
-   *
-   * 单首跳歌不发 TTS：TTS（MiIO action）与下一首的 play-url（mediaplayer ubus）是不同通道，
-   * TTS 会抢断刚下发的下一首 URL，TTS 播完后设备停在空闲态、不会自动恢复下一首的流，
-   * 于是下一首的起播确认读到 status!=1 又判其不可播——形成「一首失败连累下一首也跳」的
-   * 级联（#114）。改为静默跳歌，让下一首不被打断、正常起播；仅连续多首失败熔断时才发 TTS
-   * 提示用户是音源问题（见下方 CIRCUIT_BREAK 分支）。
-   * 电台/单曲播放无下一首，TTS 不会打断谁，仍发停播提示。
-   * 分组只对主设备发 TTS（forEachTarget 只处理播放/暂停/停止，textToSpeech 本身按主设备发）。
-   */
-  private async handleLandingFailure(opts: { tts: boolean }): Promise<void> {
+  private songFailureKey(song: Song): number | string {
+    return song.id > 0 ? song.id : song.url;
+  }
+
+  /** 起播确认失败和起播早期外停共用此路径。仅在停播时提示，避免 TTS 抢断下一首（#114）。 */
+  private async handleLandingFailure(): Promise<void> {
     if (this.state !== 'playing') return;
-
-    this.landingFailureCount++;
-    // 熔断：连续多首无法起播 → 停播 + 长文案 TTS，让用户明确知道是音源问题而不是设备问题
-    if (this.landingFailureCount >= LANDING_FAILURE_CIRCUIT_BREAK) {
-      songloft.log.error(`[PlaylistManager] Landing failure circuit breaker tripped (count=${this.landingFailureCount}), stopping playback`);
-      this.landingFailureCount = 0;
-      if (opts.tts) {
-        void this.minaService.textToSpeech(this.accountId, this.deviceId, LANDING_CIRCUIT_BREAK_TTS_TEXT).catch(() => { });
-      }
-      await this.stop();
-      return;
-    }
-
-    // 电台/单曲播放无「下一首」语义：走终点式停播
     const song = this.getCurrentSong();
-    if (song?.type === 'radio' || this.playMode === 'singlePlay') {
-      if (opts.tts) {
-        void this.minaService.textToSpeech(this.accountId, this.deviceId, LANDING_TERMINAL_FAILURE_TTS_TEXT).catch(() => { });
-      }
-      await this.stop();
+    if (!song) return;
+
+    if (song.id > 0) {
+      callHostAPI('POST', `/api/v1/songs/${song.id}/played?source=miot&type=skip`, undefined, { timeoutMs: 3000 }).catch(e => {
+        songloft.log.warn('[PlaylistManager] songSkipped notify failed: ' + String(e));
+      });
+    }
+    this.landingFailedSongs.add(this.songFailureKey(song));
+    if (this.landingFailedSongs.size >= LANDING_FAILURE_CIRCUIT_BREAK) {
+      songloft.log.error(`[PlaylistManager] Landing failure circuit breaker tripped (count=${this.landingFailedSongs.size}), stopping playback`);
+      this.landingFailedSongs.clear();
+      await this.stopAfterLandingFailure(LANDING_CIRCUIT_BREAK_TTS_TEXT);
       return;
     }
 
-    // 常规跳歌：静默切下一首（不发 TTS，避免打断下一首起播造成级联，#114）。
-    // 单首「这首歌暂时无法播放」提示具误导性（用户因此报 #114），跳歌本身用户可感知，无需提示。
-    await this.advanceToNext();
+    if (song.type === 'radio' || this.playMode === 'singlePlay' || this.songs.length === 1) {
+      await this.stopAfterLandingFailure(LANDING_TERMINAL_FAILURE_TTS_TEXT);
+      return;
+    }
+
+    await this.advanceToNext({ afterLandingFailure: true });
+  }
+
+  private async stopAfterLandingFailure(message: string): Promise<void> {
+    this.clearPendingNextIndex();
+    const stopped = this.stop();
+    const generation = this.checkTimerGeneration;
+    await stopped;
+    // 等停止指令完成再播报。等待期间如果用户已切歌，旧提示不能打断新歌。
+    const isCurrent = () => this.state === 'stopped' && generation === this.checkTimerGeneration;
+    if (isCurrent()) {
+      void this.minaService.textToSpeech(this.accountId, this.deviceId, message, isCurrent).catch(() => { });
+    }
   }
 
   /**
@@ -2340,7 +2282,7 @@ export class PlaylistManager {
     if (nextIdx < 0 || nextIdx === this.currentIndex) return;
 
     const nextSong = this.songs[nextIdx];
-    if (!nextSong || !nextSong.url) return;
+    if (!nextSong || !nextSong.url || this.isSongUnplayable(nextSong.id)) return;
     // 绝对外链（未经后端代理的远程直链）不走后端 ?prefetch=1 端点，跳过。
     if (nextSong.url.startsWith('http://') || nextSong.url.startsWith('https://')) return;
 
@@ -2355,6 +2297,7 @@ export class PlaylistManager {
       try {
         // 与 playCurrent 共用同一个选项来源，保证预热的转码产物和真实播放 URL 命中同一缓存键。
         const opts = await playbackOptionsFromConfig(this.configManager);
+        if (nextSong.id > 0 && this.prefetchRequests.get(nextSong.id) !== request) return;
         const forceMp3 = !!opts.forceMp3;
         const volumeNormalize = !!opts.normalize;
         // 本地歌曲已在服务端磁盘上：不开启转码选项时播放就是直接 ServeFile，无冷启动，预热无意义。
@@ -2439,31 +2382,52 @@ export class PlaylistManager {
         return -1;
 
       case 'random':
-        // 随机播放：避免重复直到全部播完
-        this.randomPlayed.add(this.currentIndex);
-
-        // 如果所有歌曲都播放过了，重置
-        if (this.randomPlayed.size >= len) {
-          this.randomPlayed = new Set();
-        }
-
-        // 找到未播放的歌曲
-        const unplayed: number[] = [];
-        for (let i = 0; i < len; i++) {
-          if (!this.randomPlayed.has(i)) {
-            unplayed.push(i);
-          }
-        }
-
-        if (unplayed.length === 0) {
-          return Math.floor(Math.random() * len);
-        }
-
-        return unplayed[Math.floor(Math.random() * unplayed.length)];
+        return this.getRandomNextIndex();
 
       default:
         return -1;
     }
+  }
+
+  private getRandomNextIndex(isPlayable: (index: number) => boolean = () => true): number {
+    this.randomPlayed.add(this.currentIndex);
+    const playable: number[] = [];
+    const unplayed: number[] = [];
+    for (let index = 0; index < this.songs.length; index++) {
+      if (!isPlayable(index)) continue;
+      playable.push(index);
+      if (!this.randomPlayed.has(index)) unplayed.push(index);
+    }
+    if (unplayed.length > 0) return unplayed[Math.floor(Math.random() * unplayed.length)];
+    if (playable.length === 0) return -1;
+    this.randomPlayed.clear();
+    return playable[Math.floor(Math.random() * playable.length)];
+  }
+
+  /** 优先使用已为预热保留的索引。单曲循环起播失败时沿队列找下一首，成功后仍用原模式。 */
+  private getNextPlayableIndex(afterFailure: boolean): number {
+    const len = this.songs.length;
+    if (!len) return -1;
+    const failedSong = afterFailure ? this.getCurrentSong() : undefined;
+    const failedKey = failedSong && this.songFailureKey(failedSong);
+    const isPlayable = (index: number) => {
+      const song = this.songs[index];
+      return this.songFailureKey(song) !== failedKey && !this.isSongUnplayable(song.id);
+    };
+
+    const first = afterFailure && this.playMode === 'single'
+      ? (this.currentIndex + 1) % len
+      : this.reserveNextIndex();
+    if (first < 0 || isPlayable(first)) return first;
+    if (this.playMode === 'random') return this.getRandomNextIndex(isPlayable);
+    if (this.playMode === 'single' && !afterFailure) return -1;
+
+    const count = this.playMode === 'order' ? len - first : len;
+    for (let offset = 1; offset < count; offset++) {
+      const index = (first + offset) % len;
+      if (isPlayable(index)) return index;
+    }
+    return -1;
   }
 
   /**
@@ -2519,11 +2483,12 @@ export class PlaylistManager {
    * 启动切歌定时器（基于歌曲时长）
    * @param durationSec - 歌曲时长（秒）
    */
-  private startCheckTimer(durationSec: number, keepHourlyResume?: () => boolean): void {
+  private startCheckTimer(durationSec: number, keepHourlyResume?: () => boolean, tailReferenceSec = durationSec): void {
     this.stopCheckTimer(keepHourlyResume);
     this.stopResumePoll();
 
     const delayMs = Math.max(1, Math.floor(durationSec * 1000));
+    const tailReferenceMs = Math.min(delayMs, Math.max(1, Math.floor(tailReferenceSec * 1000)));
     songloft.log.info('[PlaylistManager] Timer registered delayMs=' + delayMs);
 
     this.checkTimerFallbackDeadlineMs = Date.now() + delayMs;
@@ -2531,7 +2496,7 @@ export class PlaylistManager {
 
     // 剩余时长明显长于「探测间隔 + 尾部盲区」才启动外部停止探测，
     // 避开临近自然结束时的状态歧义（songloft-org/songloft#408）
-    const pollBudgetMs = delayMs - EXTERNAL_STOP_TAIL_GUARD_SEC * 1000;
+    const pollBudgetMs = tailReferenceMs - EXTERNAL_STOP_TAIL_GUARD_SEC * 1000;
     if (pollBudgetMs >= EXTERNAL_STOP_POLL_INTERVAL_MS) {
       this.stopPollMisses = 0;
       // 用绝对截止墙钟而非递减 budget：每次 getPlayState 的云端查询耗时（1-2s）不被计入，
@@ -2546,7 +2511,7 @@ export class PlaylistManager {
     // 那段盲区正是「设备已播完但定时器还没到点」的窗口。接管它——进入最后 TAIL_PROBE_WINDOW_SEC
     // 才起探，读到设备真实结束证据就提前切歌。仅在 duration>0 的正常定时器路径启用：
     // duration==0 由 scheduleDurationProbe 全程兜底，无需重复。
-    const tailStartDelayMs = delayMs - TAIL_PROBE_WINDOW_SEC * 1000;
+    const tailStartDelayMs = tailReferenceMs - TAIL_PROBE_WINDOW_SEC * 1000;
     this.scheduleTailProbe(tailStartDelayMs);
   }
 
@@ -2603,6 +2568,7 @@ export class PlaylistManager {
       ? Math.max(sample.duration, (song.duration - this.streamSeekOffsetSec) / this.playbackSpeed) - sample.position
       : Infinity;
     const tail = !verify && this.transitionOffset >= 0 && !this.isVoiceSuspended() && sample !== null &&
+      this.matchDeviceStream({ status: 1, duration: sample.duration }) === 'ours' &&
       Date.now() - sample.sampledAt <= DEADLINE_RETRY_MS && remaining >= 0 && remaining <= TAIL_STALL_NEAR_END_SEC;
     const pending = this.minaService.getPlayState(this.accountId, this.deviceId, { verify, tail }).finally(() => {
       if (this.tailProbeQuery === pending) this.tailProbeQuery = null;
@@ -2694,8 +2660,8 @@ export class PlaylistManager {
       this.tailLoopSample = null;
       return false;
     }
-    if (!st.hasPosition || !Number.isFinite(st.position) || st.position < 0 || !Number.isFinite(st.duration) ||
-      this.matchDeviceStream(st) !== 'ours') {
+    if (!st.hasPosition || !Number.isFinite(st.position) || st.position < 0 ||
+      !Number.isFinite(st.duration) || st.duration <= 0) {
       this.tailLoopSample = null;
       return false;
     }
@@ -2703,14 +2669,24 @@ export class PlaylistManager {
     if (!previous || Math.abs(previous.duration - st.duration) > 1) return false;
     const song = this.getCurrentSong();
     if (!song) return false;
-    const duration = Math.max(st.duration, (song.duration - this.streamSeekOffsetSec) / this.playbackSpeed);
-    const remaining = duration - previous.position;
     const elapsed = (sampleAt - previous.sampledAt) / 1000;
-    // 只扩展流长匹配的相邻尾部采样。中途回拨、长时间断采样和流长失准仍保留原有保护。
-    return remaining >= -TAIL_STALL_NEAR_END_SEC && remaining <= TAIL_STALL_NEAR_END_SEC &&
-      elapsed > 0 && elapsed <= (DEADLINE_QUERY_WAIT_MS + DEADLINE_RETRY_MS) / 1000 &&
-      elapsed + 1 >= remaining && previous.position - st.position >= LOOP_DETECT_MIN_ADVANCE_SEC &&
-      st.position <= elapsed + LOOP_DETECT_RESET_THRESHOLD_SEC;
+    if (elapsed <= 0 || elapsed > (DEADLINE_QUERY_WAIT_MS + DEADLINE_RETRY_MS) / 1000 ||
+      previous.position - st.position < LOOP_DETECT_MIN_ADVANCE_SEC ||
+      st.position > elapsed + LOOP_DETECT_RESET_THRESHOLD_SEC) return false;
+
+    const expected = (song.duration - this.streamSeekOffsetSec) / this.playbackSpeed;
+    const wasAtEnd = (end: number) => {
+      const remaining = end - previous.position;
+      return Math.abs(remaining) <= TAIL_STALL_NEAR_END_SEC && elapsed + 1 >= remaining;
+    };
+    // #130：流长可能偏大。同一上报流长在元数据尾部后确认回拨才算结束，
+    // 单凭元数据到点或持续推进仍不能截断真实长流。
+    const remainingToExpected = expected - previous.position;
+    const timeBeforeReplay = elapsed - st.position;
+    return (this.matchDeviceStream(st) === 'ours' && wasAtEnd(Math.max(st.duration, expected))) ||
+      (this.transitionOffset === 0 && expected > 0 && st.duration > expected &&
+        remainingToExpected >= -TAIL_STALL_NEAR_END_SEC &&
+        Math.abs(timeBeforeReplay - remainingToExpected) <= TAIL_STALL_NEAR_END_SEC);
   }
 
   /** 流长失准时，尾部连续进度只证明还在播放，不能用元数据截止时间证明结束。 */
@@ -2820,6 +2796,7 @@ export class PlaylistManager {
     const maxPosition = Math.max(this.tailProbeMaxPosition, this.stopPollMaxPosition);
     let reason = 'no device progress';
     let deviceEnded = false;
+    let deviceReplaying = false;
     let useMetadataFallback = false;
 
     // 负偏移是用户显式要求提前切歌，不用设备结尾反过来覆盖这个配置。
@@ -2833,7 +2810,8 @@ export class PlaylistManager {
         if (this.state !== 'playing' || this.currentIndex !== indexAtCheck || this.checkTimerGeneration !== generationAtCheck) return;
         this.recordDevicePosition(st);
         const validPosition = st.hasPosition && Number.isFinite(st.position) && st.position >= 0;
-        const looped = this.observeTailLoop(st) ||
+        const sampledLoop = this.observeTailLoop(st);
+        const looped = sampledLoop ||
           (maxPosition >= LOOP_DETECT_MIN_ADVANCE_SEC && st.position < LOOP_DETECT_RESET_THRESHOLD_SEC);
         const advancing = lastPosition >= 0 && st.position > lastPosition;
         const stillPlaying = st.status === 1 || (st.status >= 0 && advancing);
@@ -2857,6 +2835,16 @@ export class PlaylistManager {
         useMetadataFallback = fresh && isDeviceStatusKnown(st.status) && streamMatch !== 'foreign' &&
           ((st.hasPosition === false && !this.devicePositionObserved) ||
             (longBlindStream && !(Number.isFinite(st.duration) && st.duration > 0) && onlyZeroPosition));
+        // 短曲可能在首次起播检查前到点。盲区内先排除明确的取流失败，再按元数据切歌。
+        if (useMetadataFallback && !this.playbackConfirmed && this.isBlindIdleState(st) &&
+          song.type !== 'radio' && this.playMode !== 'singlePlay') {
+          const playable = await this.probeCurrentStreamPlayable();
+          if (this.state !== 'playing' || this.getCurrentSong() !== song || this.checkTimerGeneration !== generationAtCheck) return;
+          if (playable === false) {
+            this.failLandingVerify(song.id, st.status);
+            return;
+          }
+        }
         const uncertainDuration = streamMatch === 'foreign' ||
           (streamMatch === 'unknown' && this.deadlineTailEvidence !== null);
         if (!uncertainDuration) this.deadlineTailEvidence = null;
@@ -2867,8 +2855,9 @@ export class PlaylistManager {
           this.deadlineSamplePosition = validPosition && st.status === 1 ? st.position : -1;
           this.deadlineSampleAtMs = sampleAt;
         }
-        deviceEnded = tail.ended || (fresh && validPosition && st.status >= 0 && !uncertainDuration &&
-          (looped || devicePosition >= duration));
+        deviceEnded = tail.ended || (fresh && validPosition && st.status >= 0 &&
+          (sampledLoop || (!uncertainDuration && (looped || devicePosition >= duration))));
+        deviceReplaying = deviceEnded && looped && st.status === 1;
         if (tail.advancing) {
           // 持续推进可以超过元数据与最初的宽限截止时间；只从最后一份有效证据计宽限。
           this.deadlineGraceDeadlineMs = Math.min(sampleAt, Date.now()) + DEADLINE_GRACE_MS;
@@ -2882,7 +2871,11 @@ export class PlaylistManager {
           const samplePosition = this.deadlineSamplePosition;
           const sampleTime = this.deadlineSampleAtMs;
           const loopSample = this.tailLoopSample;
-          this.startCheckTimer(remaining / this.playbackSpeed);
+          const remainingSec = remaining / this.playbackSpeed;
+          // 延后主校验保护实际长流，尾部探测仍要覆盖元数据结尾附近的回拨。
+          const tailReferenceSec = this.transitionOffset === 0
+            ? (song.duration - devicePosition) / this.playbackSpeed : remainingSec;
+          this.startCheckTimer(remainingSec, undefined, tailReferenceSec);
           this.checkTimerFallbackDeadlineMs = Math.max(this.checkTimerFallbackDeadlineMs, fallbackAtCheck);
           this.deadlineLastPosition = st.position;
           this.deadlineSamplePosition = samplePosition;
@@ -2929,7 +2922,7 @@ export class PlaylistManager {
     }
     songloft.log.info('[PlaylistManager] Timer advancing: ' + (useMetadataFallback ? 'device has no position, using metadata deadline; ' : '') + reason);
     this.stopCheckTimer();
-    await this.onSongFinished();
+    await this.onSongFinished(deviceReplaying);
   }
 
   /**
@@ -2986,7 +2979,7 @@ export class PlaylistManager {
         if (this.maxProbePosition >= LOOP_DETECT_MIN_ADVANCE_SEC && st.position < LOOP_DETECT_RESET_THRESHOLD_SEC) {
           songloft.log.info(`[PlaylistManager] Loop detected (position reset ${this.maxProbePosition.toFixed(1)}s→${st.position}s), triggering auto-next`);
           this.maxProbePosition = 0;
-          this.onSongFinished().catch(e => {
+          this.onSongFinished(true).catch(e => {
             songloft.log.error('[PlaylistManager] onSongFinished error: ' + String(e));
           });
           return;
@@ -3062,6 +3055,10 @@ export class PlaylistManager {
         ? st.position * this.playbackSpeed + this.streamSeekOffsetSec
         : -1;
       const sampledLoop = this.observeTailLoop(st);
+      if (sampledLoop) {
+        this.triggerTailAdvance(`loop detected (sampled tail rewind to ${st.position.toFixed(1)}s, seek=${this.streamSeekOffsetSec}s)`, indexAtCheck, true);
+        return;
+      }
 
       if (st.sampledAt !== undefined && st.sampledAt <= this.tailProbeLastSampleAt) {
         // 缓存只供展示，重复读取不累加 stopped 命中或停滞时间，也不重锚主定时器。
@@ -3072,10 +3069,9 @@ export class PlaylistManager {
         if (st.position > this.tailProbeMaxPosition) this.tailProbeMaxPosition = st.position;
 
         // 判据 1：循环回零（复用兜底探测同源阈值）
-        if (sampledLoop || (this.tailProbeMaxPosition >= LOOP_DETECT_MIN_ADVANCE_SEC && st.position < LOOP_DETECT_RESET_THRESHOLD_SEC)) {
-          const rewind = sampledLoop ? `sampled tail rewind to ${st.position.toFixed(1)}s`
-            : `stream position reset ${this.tailProbeMaxPosition.toFixed(1)}s→${st.position.toFixed(1)}s`;
-          this.triggerTailAdvance(`loop detected (${rewind}, seek=${this.streamSeekOffsetSec}s)`, indexAtCheck);
+        if (this.tailProbeMaxPosition >= LOOP_DETECT_MIN_ADVANCE_SEC && st.position < LOOP_DETECT_RESET_THRESHOLD_SEC) {
+          const rewind = `stream position reset ${this.tailProbeMaxPosition.toFixed(1)}s→${st.position.toFixed(1)}s`;
+          this.triggerTailAdvance(`loop detected (${rewind}, seek=${this.streamSeekOffsetSec}s)`, indexAtCheck, st.status === 1);
           return;
         }
 
@@ -3141,11 +3137,11 @@ export class PlaylistManager {
    * 尾部探测命中「设备已结束」证据：清掉主定时器后提前触发 onSongFinished。
    * onSongFinished → advanceToNext → playCurrent 会经 stopCheckTimer 清掉本探测，不会重入。
    */
-  private triggerTailAdvance(reason: string, indexAtCheck: number): void {
+  private triggerTailAdvance(reason: string, indexAtCheck: number, deviceReplaying = false): void {
     if (this.state !== 'playing' || this.currentIndex !== indexAtCheck) return;
     songloft.log.info(`[PlaylistManager] Tail probe advancing early: ${reason}`);
     this.stopCheckTimer();
-    this.onSongFinished().catch(e => {
+    this.onSongFinished(deviceReplaying).catch(e => {
       songloft.log.error('[PlaylistManager] onSongFinished error: ' + String(e));
     });
   }
@@ -3289,7 +3285,7 @@ export class PlaylistManager {
                   streamAge <= 60000) {
                   songloft.log.warn(`[PlaylistManager] External stop early (status=${status}, position=${position}s), treating as landing failure`);
                   this.markSongUnplayable(song!.id, 'early-stop');
-                  await this.handleLandingFailure({ tts: true });
+                  await this.handleLandingFailure();
                   return;
                 }
                 const nearEnd = !!song && song.duration > 0 &&
@@ -3530,6 +3526,7 @@ export class PlaylistManager {
       clearTimeout(this.landingVerifyTimer);
       this.landingVerifyTimer = null;
     }
+    this.landingStreamProbe = null;
   }
 
   // ===== 外部恢复探测（stopped 态检测设备恢复播放） =====
@@ -3538,14 +3535,16 @@ export class PlaylistManager {
    * 外部恢复：设备端被物理按键或其他途径恢复播放，插件从 stopped 态重新接管自动切歌。
    * 由 checkExternalResume（无 Web 前端）和 syncManagerFromDeviceState（有 Web 前端）共同调用。
    */
-  handleExternalResume(devicePositionSec: number): void {
+  handleExternalResume(devicePositionSec: number, confirmedStream = false): void {
     if (this.externalPlayback) return;
     if (this.state !== 'stopped' || this.songs.length === 0) return;
     const song = this.getCurrentSong();
-    if (!song) return;
+    if (!song || this.isSongUnplayable(song.id)) return;
 
+    this.stopResumePoll();
     this.state = 'playing';
     this.hardStopped = false;
+    if (confirmedStream) this.confirmSongPlayback(song.id);
     if (Number.isFinite(devicePositionSec) && devicePositionSec >= 0) {
       this.devicePositionObserved = true;
       if (devicePositionSec > 0) {
@@ -3569,6 +3568,7 @@ export class PlaylistManager {
       this.scheduleDurationProbe();
       songloft.log.info(`[PlaylistManager] External resume detected, duration unknown, starting device duration probe`);
     }
+    if (confirmedStream) void this.persistState();
   }
 
   private startResumePoll(): void {
@@ -3590,38 +3590,53 @@ export class PlaylistManager {
   }
 
   private scheduleResumePoll(): void {
-    this.resumePollTimer = setTimeout(() => {
+    const generation = this.checkTimerGeneration;
+    const timer = setTimeout(() => {
+      if (timer !== this.resumePollTimer || generation !== this.checkTimerGeneration) return;
       this.resumePollTimer = null;
       this.checkExternalResume().catch(e => {
         songloft.log.warn('[PlaylistManager] checkExternalResume error: ' + String(e));
       });
     }, EXTERNAL_RESUME_POLL_INTERVAL_MS);
+    this.resumePollTimer = timer;
   }
 
   private async checkExternalResume(): Promise<void> {
-    if (this.state !== 'stopped' || this.songs.length === 0) return;
+    const song = this.getCurrentSong();
+    if (this.state !== 'stopped' || !song || this.externalPlayback) return;
 
     if (Date.now() - this.resumePollStartedAt > EXTERNAL_RESUME_POLL_MAX_MS) {
       songloft.log.info('[PlaylistManager] Resume poll timed out, giving up');
       return;
     }
+    if (this.isSongUnplayable(song.id)) {
+      this.resumePollHits = 0;
+      this.scheduleResumePoll();
+      return;
+    }
+
+    const generation = this.checkTimerGeneration;
+    const pollStartedAt = this.resumePollStartedAt;
+    const isCurrent = () => !this.externalPlayback && this.state === 'stopped' &&
+      this.checkTimerGeneration === generation && this.resumePollStartedAt === pollStartedAt && this.getCurrentSong() === song;
 
     try {
       const deviceState = await this.minaService.getPlayState(this.accountId, this.deviceId);
       const { status, position } = deviceState;
-      if (this.state !== 'stopped') return;
+      if (!isCurrent()) return;
 
-      if (status === 1) {
+      if (status === 1 && !this.isSongUnplayable(song.id)) {
         // status=1 不足以接管：小爱在放它自己的内容时同样是 1，误判会在一个曲长后强推下一首
         // 把它打断（#408 那类「停了之后又自动播放」）。物理按键恢复的正常场景放的是我们的流，
         // 'ours'/'unknown' 都放过，只挡明确认定被接管的 'foreign'。
-        if (this.matchDeviceStream(deviceState) === 'foreign') {
+        const stream = this.matchDeviceStream(deviceState);
+        if (stream === 'foreign') {
           songloft.log.info(`[PlaylistManager] Resume poll: device playing foreign media (deviceDuration=${deviceState.duration}s), not taking over`);
           this.resumePollHits = 0;
         } else {
           this.resumePollHits++;
           if (this.resumePollHits >= EXTERNAL_RESUME_CONFIRM_COUNT) {
-            this.handleExternalResume(position);
+            this.handleExternalResume(position, stream === 'ours');
             return;
           }
         }
@@ -3632,7 +3647,7 @@ export class PlaylistManager {
       songloft.log.warn('[PlaylistManager] checkExternalResume query failed: ' + String(e));
     }
 
-    if (this.state === 'stopped') {
+    if (isCurrent()) {
       this.scheduleResumePoll();
     }
   }
@@ -3640,7 +3655,7 @@ export class PlaylistManager {
   /**
    * 歌曲播放结束回调
    */
-  private async onSongFinished(): Promise<void> {
+  private async onSongFinished(deviceReplaying = false): Promise<void> {
     if (this.state !== 'playing') {
       songloft.log.info('[PlaylistManager] Not playing, skip auto-next');
       return;
@@ -3650,19 +3665,29 @@ export class PlaylistManager {
     const song = this.getCurrentSong();
     // 结束也可能仅来自元数据定时器：清除旧标记，但连续失败只由设备确认成功来重置。
     if (song) this.clearSongFailure(song.id);
-    await this.advanceToNext();
+    await this.advanceToNext({ deviceReplaying });
   }
 
   /**
    * 切到下一首并播放（自动续播核心）。playCurrent 会把新歌下发给全部目标设备。
    */
-  private async advanceToNext(): Promise<void> {
+  private async advanceToNext({ deviceReplaying = false, afterLandingFailure = false } = {}): Promise<void> {
     if (this.externalPlayback) return;
-    return this.trackPlayback(() => this.advanceToNextInternal());
+    return this.trackPlayback(() => this.advanceToNextInternal(deviceReplaying, afterLandingFailure));
   }
 
-  private async advanceToNextInternal(): Promise<void> {
-    songloft.log.info(`[PlaylistManager] Song finished, advancing from index=${this.currentIndex}`);
+  /** 队列已经结束，只有设备确实重拉本曲时才主动停止固件播放。 */
+  private async completeQueue(deviceReplaying: boolean): Promise<void> {
+    const generation = this.checkTimerGeneration;
+    const isCurrent = () => !this.externalPlayback && generation === this.checkTimerGeneration;
+    if (deviceReplaying) {
+      await this.forEachTarget('stop', target => this.minaService.stopPlay(target.account_id, target.device_id, isCurrent));
+    }
+    if (isCurrent()) await this.persistState();
+  }
+
+  private async advanceToNextInternal(deviceReplaying: boolean, afterLandingFailure: boolean): Promise<void> {
+    songloft.log.info(`[PlaylistManager] ${afterLandingFailure ? 'Landing failed' : 'Song finished'}, advancing from index=${this.currentIndex}`);
 
     if (this.onAdvanceHook && this.onAdvanceHook()) {
       songloft.log.info('[PlaylistManager] onAdvanceHook returned true, stopping playback');
@@ -3672,7 +3697,7 @@ export class PlaylistManager {
 
     // 通知后端当前歌曲播放完成（触发 JS 插件播放事件广播）
     const finishedSong = this.songs[this.currentIndex];
-    if (finishedSong && finishedSong.id > 0) {
+    if (!afterLandingFailure && finishedSong && finishedSong.id > 0) {
       callHostAPI('POST', `/api/v1/songs/${finishedSong.id}/played?source=miot`, undefined, { timeoutMs: 3000 }).catch(e => {
         songloft.log.warn('[PlaylistManager] songPlayed notify failed: ' + String(e));
       });
@@ -3689,96 +3714,91 @@ export class PlaylistManager {
       this.streamSeekOffsetSec = 0;
       this.hardStopped = true;
       songloft.log.info('[PlaylistManager] Single-play completed, pausing on current song');
+      await this.completeQueue(deviceReplaying);
       return;
     }
 
-    // 必须是 prefetchNextSong 预热过的那首（reserveNextIndex 已把两者锁到同一首），
-    // 否则随机模式下播的永远是没预热的歌，开了音量均衡就要冷启动整首 loudnorm。
-    // 跳过仍在冷却期的歌曲，最多扫描 songs.length 次。候选全部被标记时重试原定下一首，
-    // 让暂时抖动有恢复机会；真正持续起播失败仍由连续失败熔断保护（#494）。
-    let nextIdx = this.reserveNextIndex();
-    const firstCandidate = nextIdx;
-    const randomPlayedBeforeSkips = this.playMode === 'random' &&
-      this.isSongUnplayable(this.songs[nextIdx]?.id ?? 0) ? new Set(this.randomPlayed) : null;
-    let unplayableSkips = 0;
-    while (nextIdx >= 0 && this.isSongUnplayable(this.songs[nextIdx]?.id ?? 0)) {
-      if (unplayableSkips >= this.songs.length || (this.playMode === 'single' && unplayableSkips > 0)) {
-        nextIdx = -1;
-        break;
-      }
-      const skipped = this.songs[nextIdx];
-      songloft.log.info(`[PlaylistManager] Skipping known-unplayable song index=${nextIdx} id=${skipped?.id} title=${skipped?.title}`);
-      this.currentIndex = nextIdx;
-      this.clearPendingNextIndex();
-      nextIdx = this.reserveNextIndex();
-      unplayableSkips++;
-    }
-    if (nextIdx < 0 && unplayableSkips > 0) {
-      songloft.log.warn(`[PlaylistManager] All next candidates temporarily unplayable, retrying index=${firstCandidate} after ${unplayableSkips} skips`);
-      nextIdx = firstCandidate;
-      if (randomPlayedBeforeSkips) this.randomPlayed = randomPlayedBeforeSkips;
-      this.clearPendingNextIndex();
-    }
+    const nextIdx = this.getNextPlayableIndex(afterLandingFailure);
     if (nextIdx < 0) {
+      if (afterLandingFailure || this.pendingNextIndex >= 0) {
+        songloft.log.warn('[PlaylistManager] No playable next song, stopping playback');
+        await this.stopAfterLandingFailure(NO_PLAYABLE_SONG_TTS_TEXT);
+        return;
+      }
       songloft.log.info('[PlaylistManager] No next song, playback complete');
       this.state = 'stopped';
       this.playStartTimeMs = 0;
+      await this.completeQueue(deviceReplaying);
       return;
     }
 
     this.currentIndex = nextIdx;
-    const ok = await this.playCurrent();
-    if (ok) {
+    const retrySong = this.songs[nextIdx];
+    let pending = this.playCurrent();
+    let generation = this.checkTimerGeneration;
+    if (await pending) {
       await this.persistState();
       return;
     }
+    if (generation !== this.checkTimerGeneration || this.getCurrentSong() !== retrySong) return;
 
     // 常见于设备超时 code=3012。云端秒级抖动通常持续 10~60s，单次 3s 重试命中率过低
     // （songloft-org/songloft-player#45）：改指数退避多轮，给云端恢复的机会，仍失败才跳下一首。
-    const retryIndex = this.currentIndex;
     const AUTO_NEXT_RETRY_DELAYS_MS = [3000, 8000];
-    let retryOk = false;
-    for (let attempt = 0; attempt < AUTO_NEXT_RETRY_DELAYS_MS.length; attempt++) {
-      const delayMs = AUTO_NEXT_RETRY_DELAYS_MS[attempt];
+    for (const [attempt, delayMs] of AUTO_NEXT_RETRY_DELAYS_MS.entries()) {
       songloft.log.warn(`[PlaylistManager] Auto-next play failed, retrying in ${delayMs}ms (attempt ${attempt + 1}/${AUTO_NEXT_RETRY_DELAYS_MS.length})`);
       await new Promise(r => setTimeout(r, delayMs));
-      if (this.state !== 'playing' || this.currentIndex !== retryIndex) return;
+      if (this.state !== 'playing' || generation !== this.checkTimerGeneration || this.getCurrentSong() !== retrySong) return;
+      if (this.isSongUnplayable(retrySong.id)) break;
 
-      if (await this.playCurrent({ skipAnnouncement: true })) {
-        retryOk = true;
-        break;
-      }
-    }
-    if (retryOk) {
-      await this.persistState();
-      return;
-    }
-
-    // 重试仍失败，尝试跳到下一首（上一句 playCurrent 已把 pending 清掉，这里会重新定一首）
-    const skipIdx = this.reserveNextIndex();
-    if (skipIdx >= 0 && skipIdx !== this.currentIndex) {
-      songloft.log.warn('[PlaylistManager] Retry failed, skipping to next song');
-      this.currentIndex = skipIdx;
-      const skipOk = await this.playCurrent();
-      if (skipOk) {
+      pending = this.playCurrent({ skipAnnouncement: true });
+      generation = this.checkTimerGeneration;
+      if (await pending) {
         await this.persistState();
         return;
       }
+      if (generation !== this.checkTimerGeneration || this.getCurrentSong() !== retrySong) return;
+    }
+
+    // 重试仍失败，尝试跳到下一首（上一句 playCurrent 已把 pending 清掉，这里会重新定一首）
+    const skipIdx = this.getNextPlayableIndex(true);
+    if (skipIdx >= 0) {
+      songloft.log.warn('[PlaylistManager] Retry failed, skipping to next song');
+      this.currentIndex = skipIdx;
+      const skipSong = this.songs[skipIdx];
+      pending = this.playCurrent();
+      generation = this.checkTimerGeneration;
+      if (await pending) {
+        await this.persistState();
+        return;
+      }
+      if (generation !== this.checkTimerGeneration || this.getCurrentSong() !== skipSong) return;
     }
 
     songloft.log.error('[PlaylistManager] Auto-next failed after retry, stopping');
     // 熔断计数：多首连续硬失败达阈值时给用户 TTS 提示（#466）
-    this.landingFailureCount++;
-    if (this.landingFailureCount >= LANDING_FAILURE_CIRCUIT_BREAK) {
-      this.landingFailureCount = 0;
-      void this.minaService.textToSpeech(this.accountId, this.deviceId, LANDING_CIRCUIT_BREAK_TTS_TEXT).catch(() => { });
+    const failedSong = this.getCurrentSong();
+    if (failedSong) this.landingFailedSongs.add(this.songFailureKey(failedSong));
+    let message: string | undefined;
+    if (this.landingFailedSongs.size >= LANDING_FAILURE_CIRCUIT_BREAK) {
+      this.landingFailedSongs.clear();
+      message = LANDING_CIRCUIT_BREAK_TTS_TEXT;
     }
+    await this.settleFailedDispatch(message);
+  }
+
+  /** 下发耗尽仍可能是云端假失败。清空旧锚点，保留设备后来确认起播时的接管能力（#98）。 */
+  private async settleFailedDispatch(message?: string): Promise<void> {
+    const generation = this.checkTimerGeneration;
+    const isCurrent = () => !this.externalPlayback && this.state === 'stopped' && generation === this.checkTimerGeneration;
     this.state = 'stopped';
     this.playStartTimeMs = 0;
-    // 张开外部恢复兜底网：下发失败可能仍是假失败（#98），而 playCurrent 的核实也有漏判的可能
-    // （设备既不上报流长、位置又超出起播窗口）。轮询发现设备其实在放我们的流就重新接管切歌，
-    // 否则这里就是播放的终点。stop() 一直有这一步，这条失败路径此前漏了。
+    await this.persistState();
+    if (!isCurrent()) return;
     this.startResumePoll();
+    if (message) {
+      void this.minaService.textToSpeech(this.accountId, this.deviceId, message, isCurrent).catch(() => { });
+    }
   }
 
   /**
@@ -3816,7 +3836,7 @@ export class PlaylistManager {
   /**
    * 持久化播放状态到设备配置
    */
-  private async persistState(): Promise<void> {
+  private async persistState(rememberPlaylistMode = false, progressPositionSec?: number): Promise<void> {
     const anchor = this.buildResumeAnchor();
     if (isTempPlaylistId(this.playlistId)) {
       try {
@@ -3840,6 +3860,11 @@ export class PlaylistManager {
       }
       return;
     }
+    const saveProgress = this.persistPlaylistProgress(
+      rememberPlaylistMode ? this.playMode : undefined,
+      false,
+      progressPositionSec,
+    );
     try {
       await this.configManager.updateDevice(this.accountId, this.deviceId, {
         playlist_id: this.playlistId,
@@ -3854,7 +3879,7 @@ export class PlaylistManager {
     } catch (e) {
       songloft.log.warn('[PlaylistManager] Failed to persist state: ' + String(e));
     }
-    await this.persistPlaylistProgress();
+    await saveProgress;
   }
 
   /**
@@ -3866,27 +3891,31 @@ export class PlaylistManager {
    *
    * 挂在 persistState 里而不是各调用点：persistState 是 play / pause / stop / next /
    * previous / 自动切歌的唯一收口，跟着它走就不会有哪条路漏记。
-   * 停止态也照记（要的就是「停在哪首」），只是曲内位置归零。
+   * 停止态也照记（要的就是「停在哪首」）。主动停止由调用方传入停止前的位置，
+   * 避免清理运行时状态后把曲内进度覆盖为 0。
    */
-  private async persistPlaylistProgress(): Promise<void> {
+  private async persistPlaylistProgress(mode?: PlayMode, modeOnly = false, positionOverride?: number): Promise<void> {
     const song = this.getCurrentSong();
     if (!song || song.id <= 0 || this.playlistId <= 0) return;
-    let positionSec = 0;
-    if (this.state === 'playing') {
+    let positionSec = positionOverride === undefined ? 0 : Math.max(0, Math.floor(positionOverride));
+    if (positionOverride === undefined && this.state === 'playing') {
       positionSec = Math.max(0, Math.floor(this.getPosition()));
-    } else if (this.state === 'paused') {
+    } else if (positionOverride === undefined && this.state === 'paused') {
       positionSec = Math.max(0, Math.floor(this.pausedPositionSec));
     }
     try {
+      const scope = await progressScopeFor(this.configManager, this.accountId, this.deviceId);
       await this.configManager.savePlaylistProgress(
-        playlistProgressScope(this.accountId, this.deviceId),
+        scope,
         {
           playlist_id: this.playlistId,
           song_id: song.id,
           song_index: this.currentIndex,
           position_sec: positionSec,
           updated_at: Date.now(),
+          ...(mode ? { play_mode: mode } : {}),
         },
+        modeOnly,
       );
     } catch (e) {
       songloft.log.warn('[PlaylistManager] Failed to persist playlist progress: ' + String(e));
@@ -3929,6 +3958,7 @@ export class PlaylistManager {
     seekOffsetSec: number;
   }): Promise<void> {
     const epoch = this.playbackEpoch;
+    const generation = this.checkTimerGeneration;
     const song = this.getCurrentSong();
     if (!song || song.id !== anchor.songId) {
       return;
@@ -3970,7 +4000,8 @@ export class PlaylistManager {
     }
 
     const deviceState = await this.minaService.getPlayState(this.accountId, this.deviceId);
-    if (this.externalPlayback || epoch !== this.playbackEpoch) return;
+    if (this.externalPlayback || epoch !== this.playbackEpoch || generation !== this.checkTimerGeneration ||
+      this.getCurrentSong() !== song) return;
     this.recordDevicePosition(deviceState);
     if (deviceState.status < 0) {
       songloft.log.warn(`[PlaylistManager] Resume after reload: device status unavailable, rebuilding timer at ${estimated.toFixed(1)}s`);
@@ -3996,14 +4027,12 @@ export class PlaylistManager {
     }
 
     songloft.log.info(`[PlaylistManager] Resume after reload: device not playing our stream (status=${deviceState.status} deviceDuration=${deviceState.duration}s), re-pushing seek=${estimated.toFixed(1)}s song=${song.title}`);
-    const ok = await this.playCurrent({ seekSeconds: estimated, skipAnnouncement: true });
-    if (!ok) {
+    const pending = this.playCurrent({ seekSeconds: estimated, skipAnnouncement: true });
+    const generationAtPush = this.checkTimerGeneration;
+    const ok = await pending;
+    if (!ok && generationAtPush === this.checkTimerGeneration && this.getCurrentSong() === song) {
       songloft.log.warn('[PlaylistManager] Resume after reload failed, staying stopped');
-      this.state = 'stopped';
-      this.playStartTimeMs = 0;
-      // 与 advanceToNext 的失败收尾同源：重推失败可能是 3012 假失败且核实漏判（#98），
-      // 留一张外部恢复兜底网，别让重载后的一次下发失败变成永久停摆。
-      this.startResumePoll();
+      await this.settleFailedDispatch();
     }
   }
 }
@@ -4293,6 +4322,8 @@ export class PlaylistManagerMap {
       const devices = await this.configManager.getDevices(accountId);
       const devCfg = devices.find(d => d.device_id === deviceId);
       if (!devCfg) return null;
+      const deviceMode = normalizePlayMode(devCfg.play_mode);
+      manager.initWithSongs([], 0, deviceMode, 0);
 
       // 检测临时歌手歌单：记录待恢复标记，等索引就绪后由 restoreTempPlaylists 完成
       const tempArtist = devCfg.temp_artist;
@@ -4313,17 +4344,21 @@ export class PlaylistManagerMap {
       let songs: Song[] = [];
       let sortBy = '';
       let sortOrder = '';
-      try {
-        const pl: any = await songloft.playlists.getById(devCfg.playlist_id);
-        if (pl && pl.sort_by) {
-          sortBy = pl.sort_by;
-          sortOrder = pl.sort_order || 'asc';
+      if (!isAllSongsPlaylist(devCfg.playlist_id)) {
+        try {
+          const pl: any = await songloft.playlists.getById(devCfg.playlist_id);
+          if (pl && pl.sort_by) {
+            sortBy = pl.sort_by;
+            sortOrder = pl.sort_order || 'asc';
+          }
+        } catch (e) {
+          songloft.log.warn(`[PlaylistManagerMap] restoreFromConfig: getById for sort failed: ${String(e)}`);
         }
-      } catch (e) {
-        songloft.log.warn(`[PlaylistManagerMap] restoreFromConfig: getById for sort failed: ${String(e)}`);
       }
       try {
-        const result = await songloft.playlists.getSongs(devCfg.playlist_id, { limit: 100000, sort: sortBy, order: sortOrder } as any);
+        const result = isAllSongsPlaylist(devCfg.playlist_id)
+          ? await loadAllSongs()
+          : await songloft.playlists.getSongs(devCfg.playlist_id, { limit: 100000, sort: sortBy, order: sortOrder } as any);
         const desc = result ? (Array.isArray(result) ? String(result.length) : 'non-array') : 'null';
         songloft.log.info(`[PlaylistManagerMap] restoreFromConfig playlistId=${devCfg.playlist_id} sort=${sortBy} order=${sortOrder} songs=${desc}`);
         if (result && Array.isArray(result)) {
@@ -4334,8 +4369,20 @@ export class PlaylistManagerMap {
       }
 
       if (songs.length > 0) {
-        const startIndex = devCfg.current_song_index || 0;
-        const playMode = normalizePlayMode(devCfg.play_mode);
+        // 虚拟歌单随曲库变化，优先用持久化歌曲身份定位，避免增删歌曲后落到另一首。
+        const restoredSongIndex = isAllSongsPlaylist(devCfg.playlist_id)
+          ? songs.findIndex(song => song.id === devCfg.resume_song_id)
+          : -1;
+        const startIndex = restoredSongIndex >= 0 ? restoredSongIndex : devCfg.current_song_index || 0;
+        let playMode = deviceMode;
+        try {
+          const progress = await this.configManager.getPlaylistProgress(
+            playlistProgressScope(accountId, deviceId), devCfg.playlist_id,
+          );
+          playMode = normalizePlayMode(progress?.play_mode, deviceMode);
+        } catch (e) {
+          songloft.log.warn('[PlaylistManagerMap] Failed to restore playlist play mode: ' + String(e));
+        }
         manager.initWithSongs(songs, startIndex, playMode, devCfg.playlist_id);
         // 恢复持久化的倍速（缺省 1.0）。仅设字段，不触发重推——恢复时本就不在播。
         const speed = typeof devCfg.play_speed === 'number' && devCfg.play_speed > 0

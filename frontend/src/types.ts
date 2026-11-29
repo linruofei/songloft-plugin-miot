@@ -42,6 +42,7 @@ export interface MiotConfig {
   external_search_timeout: number;
   external_search_no_import: boolean;
   search_priority: 'parallel' | 'local_first' | 'external_first';
+  song_match_threshold: number;
   music_api_model_disabled: string[];
   music_api_model_defaults: string[];
   indicator_light_enabled: boolean;
@@ -125,9 +126,18 @@ export interface DeviceGroup {
   updated_at?: string;
 }
 
+export interface ProgressGroup {
+  id: string;
+  name: string;
+  members: DeviceMember[];
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface Playlist {
   id: number;
   name: string;
+  is_virtual?: boolean;
   song_count?: number;
   type?: string;
   sort_by?: string;
@@ -145,7 +155,7 @@ export interface Song {
   is_live?: boolean;
 }
 
-/** 某台设备在某个歌单上次播到哪一首（后端 GET /playlists/:id/progress） */
+/** 当前播放范围在某个歌单上次播到哪一首（后端 GET /playlists/:id/progress） */
 export interface PlaylistProgress {
   playlist_id: number;
   song_id: number;
@@ -180,6 +190,7 @@ export interface SleepTimerStatus {
 }
 
 export interface ConversationMessage {
+  routing_trace?: string[];
   id?: string;
   timestamp?: number | string;
   account_id?: string;

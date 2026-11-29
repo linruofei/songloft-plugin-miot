@@ -1,3 +1,5 @@
+import { loader as dependencyLoader } from './chat_loader.mjs';
+const loadDependency = dependencyLoader();
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -13,6 +15,10 @@ function loadSource(path, dependencies = {}) {
   });
   const exports = {};
   new Function('require', 'exports', outputText)(name => {
+    if (name === './library_playlist' || name === '../player/library_playlist') {
+      return loadSource('../src/player/library_playlist.ts', {});
+    }
+    if (name.endsWith('/song_match')) return loadDependency('../src/indexing/song_match.ts');
     assert.ok(Object.hasOwn(dependencies, name), `unexpected dependency: ${name}`);
     return dependencies[name];
   }, exports);
@@ -352,7 +358,7 @@ for (const name of ['继续听', '取消收藏歌曲', '不存在的歌单']) {
       assert.deepEqual(speech, [`未找到歌单：${name}`]);
       assert.ok(warnings.includes(`[MusicCommandService] Playlist not found: ${name} (indexReady=true playlists=2 refreshing=false)`));
     } else {
-      assert.deepEqual(plays, [[name === '继续听' ? 7 : 8, 0, 'order']]);
+      assert.deepEqual(plays, [[name === '继续听' ? 7 : 8, 0]]);
       assert.deepEqual(speech, []);
     }
   });

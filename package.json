@@ -1,6 +1,6 @@
 {
   "name": "miot",
-  "version": "2026.11.4.0001",
+  "version": "2026.11.27.0",
   "description": "通过 MIoT 协议把歌曲投放到智能音箱设备",
   "private": true,
   "scripts": {
@@ -16,7 +16,7 @@
     "sync:tts": "node scripts/sync-tts-commands.mjs"
   },
   "devDependencies": {
-    "@songloft/plugin-builder": "^2.13.7",
+    "@songloft/plugin-builder": "2.22.0",
     "@songloft/plugin-sdk": "2.18.0",
     "pinyin-pro": "^3.28.1",
     "segmentit": "^2.0.3",

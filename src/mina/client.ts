@@ -6,6 +6,7 @@ import { CookieJar } from '../utils/cookie';
 import { fetchWithRedirects } from '../utils/http';
 import { generateDeviceId } from '../utils/crypto';
 import { isDebugLog } from '../utils/debug';
+import { isDeviceIdle } from '../playback/device_state';
 import {
   MINA_API_BASE_URL,
   MINA_SID,
@@ -31,8 +32,12 @@ const PLAY_STATUS_PLAYING = 1;
 const PAUSE_VERIFY_ATTEMPTS = 2;
 /** 每次回读前的等待时间（ms），给设备状态上报留缓冲 */
 const PAUSE_VERIFY_DELAY_MS = 700;
+/** 非零停止回执的有限核验，仅供回答中断使用。 */
+const INTERRUPT_VERIFY_ATTEMPTS = 2;
+const INTERRUPT_VERIFY_DELAY_MS = 700;
 
 const UBUS_TIMEOUT_MS = 5000;
+const STATUS_LOG_LABEL = 'status';
 const STATUS_INTERVAL_MS = 5000;
 const STATUS_MIN_INTERVAL_MS = 3000;
 const STATUS_TAIL_INTERVAL_MS = 1000;
@@ -177,6 +182,12 @@ export class MinaHTTPClient {
    *   参考 xiaomusic：player_play_music 有兼容性风险，非兼容型号仍走 player_play_url。
    */
   async playByUrl(deviceId: string, url: string, hardware = '', disabledModels?: string[], keepLight = false, customAudioId?: string, lyricsMode?: { enabled: boolean; songName?: string; metadata?: PlayMetadata }, current?: () => boolean, nextUrl?: string, nextAudioId?: string, extraItems?: Array<{ url: string; audioId?: string }>): Promise<boolean> {
+    return (await this.preparePlayByUrl(deviceId, url, hardware, disabledModels, keepLight, customAudioId, lyricsMode, current, nextUrl, nextAudioId, extraItems))();
+  }
+
+  /** 先完成歌词搜索或直链预停；分组等待所有成员准备后，再一起调用返回的下发函数。 */
+  async preparePlayByUrl(deviceId: string, url: string, hardware = '', disabledModels?: string[], keepLight = false, customAudioId?: string, lyricsMode?: { enabled: boolean; songName?: string; metadata?: PlayMetadata }, current?: () => boolean, nextUrl?: string, nextAudioId?: string, extraItems?: Array<{ url: string; audioId?: string }>): Promise<() => Promise<boolean>> {
+    if (current?.() === false) return async () => false;
     const useMusicAPI = hardware ? needUsePlayMusicAPI(hardware, disabledModels) : false;
     if (isDebugLog()) {
       const disabled = Array.isArray(disabledModels) ? disabledModels.join(',') : '';
@@ -188,33 +199,52 @@ export class MinaHTTPClient {
         const audioId = await this.searchAudioId(lyricsMode.metadata || lyricsMode.songName || '', fallbackAudioId);
         const displayName = this.formatPlayMetadataForLog(lyricsMode.metadata || lyricsMode.songName || '');
         songloft.log.info(`[MinaClient] touchscreen lyrics selected audioID=${audioId} fallbackAudioID=${fallbackAudioId} song=${displayName}`);
-        // xiaomusic 的 continue_play 通过 _type=1 设置 audio_type=MUSIC；这是触屏歌词/封面的前提。
-        const ok = await this.playByMusicURL(deviceId, url, true, audioId, 'play-music:lyrics', current, nextUrl, nextAudioId, extraItems);
-        if (ok) {
-          return true;
-        }
-
-        if (audioId !== fallbackAudioId) {
-          songloft.log.warn(`[MinaClient] searched audioID failed, retrying default audioID=${fallbackAudioId} in touchscreen lyrics mode`);
-          const defaultLyricsOK = await this.playByMusicURL(deviceId, url, true, fallbackAudioId, 'play-music:lyrics-default', current, nextUrl, nextAudioId, extraItems);
-          if (defaultLyricsOK) {
-            return true;
-          }
-        }
-
-        songloft.log.warn('[MinaClient] playByMusicURL failed in touchscreen lyrics mode, retrying normal Music API playback');
-        const normalMusicOK = await this.playByMusicURL(deviceId, url, keepLight, fallbackAudioId, 'play-music:fallback', current, nextUrl, nextAudioId, extraItems);
-        if (normalMusicOK) {
-          return true;
-        }
-
-        songloft.log.warn('[MinaClient] normal Music API fallback failed, trying player_play_url');
-        return this.playURL(deviceId, url, keepLight, current);
+        return () => this.playWithLyrics(deviceId, url, audioId, fallbackAudioId, keepLight, current, nextUrl, nextAudioId, extraItems);
       }
 
-      return this.playByMusicURL(deviceId, url, keepLight, fallbackAudioId, 'play-music', current, nextUrl, nextAudioId, extraItems);
+      // REPLACE_ALL 替换旧播放；预停会让各设备的云端往返差异累积到起播时差（#138）。
+      return () => this.playByMusicURL(deviceId, url, keepLight, fallbackAudioId, 'play-music', current, nextUrl, nextAudioId, extraItems);
     }
-    return this.playURL(deviceId, url, keepLight, current);
+    return this.prepareDirectPlay(deviceId, url, keepLight, current);
+  }
+
+  private async playWithLyrics(deviceId: string, url: string, audioId: string, fallbackAudioId: string, keepLight: boolean, current?: () => boolean, nextUrl?: string, nextAudioId?: string, extraItems?: Array<{ url: string; audioId?: string }>): Promise<boolean> {
+    // xiaomusic 的 continue_play 通过 _type=1 设置 audio_type=MUSIC；这是触屏歌词/封面的前提。
+    const ok = await this.playByMusicURL(deviceId, url, true, audioId, 'play-music:lyrics', current, nextUrl, nextAudioId, extraItems);
+    if (ok) {
+      return true;
+    }
+
+    if (audioId !== fallbackAudioId) {
+      songloft.log.warn(`[MinaClient] searched audioID failed, retrying default audioID=${fallbackAudioId} in touchscreen lyrics mode`);
+      const defaultLyricsOK = await this.playByMusicURL(deviceId, url, true, fallbackAudioId, 'play-music:lyrics-default', current, nextUrl, nextAudioId, extraItems);
+      if (defaultLyricsOK) {
+        return true;
+      }
+    }
+
+    songloft.log.warn('[MinaClient] playByMusicURL failed in touchscreen lyrics mode, retrying normal Music API playback');
+    const normalMusicOK = await this.playByMusicURL(deviceId, url, keepLight, fallbackAudioId, 'play-music:fallback', current, nextUrl, nextAudioId, extraItems);
+    if (normalMusicOK) {
+      return true;
+    }
+
+    songloft.log.warn('[MinaClient] normal Music API fallback failed, trying player_play_url');
+    return (await this.prepareDirectPlay(deviceId, url, keepLight, current))();
+  }
+
+  /** player_play_url 没有 REPLACE_ALL，保留 #481 的 pause → stop 清理旧媒体上下文。 */
+  private async prepareDirectPlay(deviceId: string, url: string, keepLight: boolean, current?: () => boolean): Promise<() => Promise<boolean>> {
+    if (current?.() === false) return async () => false;
+    try {
+      const startedAt = Date.now();
+      const stopped = current ? (await this.playerStopGuarded(deviceId, current)) === 'stopped' : await this.playerStop(deviceId);
+      songloft.log.info(`[MinaClient] Pre-stop before play device=${deviceId} accepted=${stopped} elapsedMs=${Date.now() - startedAt}`);
+      if (!stopped) songloft.log.warn('[MinaClient] Pre-stop rejected, continuing with replacement URL');
+    } catch (e) {
+      songloft.log.warn('[MinaClient] Pre-stop before play failed, continuing: ' + String(e));
+    }
+    return () => current?.() === false ? Promise.resolve(false) : this.playURL(deviceId, url, keepLight, current);
   }
 
   /**
@@ -469,11 +499,27 @@ export class MinaHTTPClient {
    * 统一带日志标签，并按设备级返回码判定成功：只看 ubus 外层 code 会把
    * 「云端受理了但音箱拒绝执行」也当成功，导致暂停等操作静默失效。
    */
-  private async playerOperation(deviceId: string, action: 'play' | 'pause' | 'stop', isCurrent?: () => boolean): Promise<boolean> {
+  private async playerOperation(deviceId: string, action: 'play' | 'pause' | 'stop', isCurrent?: () => boolean, verifyRejectedStop = false): Promise<boolean> {
     const message = { action, media: 'app_ios' };
     const result = await this.ubusRequest(deviceId, 'player_play_operation', 'mediaplayer', message, 'play-op:' + action, isCurrent);
     if (isCurrent?.() === false) return false;
-    return this.isDeviceResultOK(result, 'player_play_operation:' + action);
+    if (this.isDeviceResultOK(result, 'player_play_operation:' + action)) return true;
+    // HD 在实际停止后仍可能给出非零设备回执（#140）；只在回答中断流程中回读，
+    // 不把未知错误码列为成功，也不改变普通播放控制的错误语义。
+    const code = Number((result?.data as { code?: unknown } | undefined)?.code);
+    if (!verifyRejectedStop || action !== 'stop' || result?.code !== 0 || !Number.isFinite(code) || code === 0) return false;
+    for (let i = 0; i < INTERRUPT_VERIFY_ATTEMPTS; i++) {
+      if (i > 0) await new Promise(resolve => setTimeout(resolve, INTERRUPT_VERIFY_DELAY_MS));
+      if (isCurrent?.() === false) return false;
+      // verify 绕过操作前缓存；每次串行读完后才发下一次，不重复使用在途采样。
+      const raw = await this.getPlayerStatus(deviceId, { verify: true });
+      if (isCurrent?.() === false || !this.isDeviceResultOK(raw, 'interrupt-stop-status')) return false;
+      const info = (raw?.data as { info?: string } | undefined)?.info;
+      const status = JSON.parse(info || '{}').status;
+      if (!isDeviceIdle(status)) return false;
+    }
+    songloft.log.warn(`[MinaClient] interrupt stop device=${deviceId} code=${code} confirmed idle by two fresh reads`);
+    return true;
   }
 
   /**
@@ -537,12 +583,12 @@ export class MinaHTTPClient {
     return this.playerOperation(deviceId, 'stop', isCurrent);
   }
 
-  /** 中断回答专用：每条指令在设备队列内发送前检查是否已被新操作取代。 */
-  async playerStopGuarded(deviceId: string, isCurrent: () => boolean): Promise<'stopped' | 'failed' | 'cancelled'> {
+  /** 每条指令在设备队列内检查取消；回答中断可对非零停止回执做有限回读。 */
+  async playerStopGuarded(deviceId: string, isCurrent: () => boolean, verifyRejectedStop = false): Promise<'stopped' | 'failed' | 'cancelled'> {
     if (!isCurrent()) return 'cancelled';
     await this.playerOperation(deviceId, 'pause', isCurrent);
     if (!isCurrent()) return 'cancelled';
-    const stopped = await this.playerOperation(deviceId, 'stop', isCurrent);
+    const stopped = await this.playerOperation(deviceId, 'stop', isCurrent, verifyRejectedStop);
     if (!isCurrent()) return 'cancelled';
     return stopped ? 'stopped' : 'failed';
   }
@@ -570,8 +616,15 @@ export class MinaHTTPClient {
    */
   async setVolume(deviceId: string, volume: number): Promise<boolean> {
     const v = Math.max(0, Math.min(100, Math.floor(volume)));
-    const message = { volume: v };
-    return (await this.ubusRequest(deviceId, 'player_set_volume', 'mediaplayer', message)) !== null;
+    const message = { volume: v, media: 'app_ios' };
+    const result = await this.ubusRequest(
+      deviceId,
+      'player_set_volume',
+      'mediaplayer',
+      message,
+      'set-volume',
+    );
+    return this.isDeviceResultOK(result, 'player_set_volume');
   }
 
   /**
@@ -746,12 +799,21 @@ export class MinaHTTPClient {
       // 只计实际提前发出的请求；缓存命中和普通五秒查询不消耗/补充额度。
       // 额度跟随控制上下文，不随播放器重排结束定时器或页面轮询而重置。
       if (fastTail && Date.now() < query.nextAt) query.tailFastQueries++;
+      const logLabel = isDebugLog() ? STATUS_LOG_LABEL : '';
       let result: UbusResponse | null = null;
       try {
-        result = await this.doUbusRequest(deviceId, 'player_get_play_status', 'mediaplayer', {}, isDebugLog() ? 'status' : '');
+        result = await this.doUbusRequest(deviceId, 'player_get_play_status', 'mediaplayer', {}, logLabel);
         const data = result?.data as { info?: string } | undefined;
         const info = JSON.parse(data?.info || '{}');
-        if (typeof info.status !== 'number' || !Number.isFinite(info.status) || info.status < 0) result = null;
+        if (!Number.isFinite(info.status) || info.status < 0) {
+          result = null;
+        } else if (logLabel && revision === query.revision) {
+          // 设备可能先返回很长的媒体列表。记录播放器使用的字段，保留实际的零位置。
+          const { position, duration } = info.play_song_detail ?? {};
+          const positionMs = Number.isFinite(position) && position >= 0 ? position : 'missing';
+          const durationMs = Number.isFinite(duration) && duration > 0 ? duration : 'missing';
+          songloft.log.info(`[MinaClient] status sample device=${deviceId} status=${info.status} position_ms=${positionMs} duration_ms=${durationMs}`);
+        }
       } catch {
         result = null;
       }
@@ -847,6 +909,20 @@ export class MinaHTTPClient {
       : this.doUbusRequest(deviceId, method, path, message, logLabel, isCurrent, preserveErrors));
   }
 
+  /** 等队列轮到播放后占位；分组把播放全部入队，再统一释放，避免后台查询插入。 */
+  reservePlaybackQueue(deviceId: string): { ready: Promise<void>; release: () => void } {
+    let markReady!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { markReady = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    void this.enqueueUbus(deviceId, false, async () => {
+      markReady();
+      await released;
+      return null;
+    });
+    return { ready, release };
+  }
+
   private enqueueUbus(deviceId: string, status: boolean, run: UbusTask['run']): Promise<UbusResponse | null> {
     let queue = this.ubusQueues.get(deviceId);
     if (!queue) {
@@ -912,12 +988,13 @@ export class MinaHTTPClient {
     // 检查响应码
     if (result.code !== 0) {
       if (logLabel) {
-        songloft.log.warn(`[MinaClient] ${logLabel} ubus non-zero code=${result.code} message=${result.message || ''} data=${this.summarizeForLog(result.data)}`);
+        const detail = logLabel === STATUS_LOG_LABEL ? '' : ` data=${this.summarizeForLog(result.data)}`;
+        songloft.log.warn(`[MinaClient] ${logLabel} ubus non-zero code=${result.code} message=${result.message || ''}${detail}`);
       }
       return preserveErrors ? result : null;
     }
 
-    if (logLabel) {
+    if (logLabel && logLabel !== STATUS_LOG_LABEL) {
       songloft.log.info(`[MinaClient] ${logLabel} ubus success code=${result.code} message=${result.message || ''} data=${this.summarizeForLog(result.data)}`);
     }
     return result;
@@ -1088,13 +1165,14 @@ export class MinaHTTPClient {
 
     try {
       const text = response.text() as string;
-      if (logLabel) {
+      if (logLabel && logLabel !== STATUS_LOG_LABEL) {
         songloft.log.info(`[MinaClient] ${logLabel} HTTP POST response=${this.summarizeForLog(text)}`);
       }
       return JSON.parse(transformResponseText ? transformResponseText(text) : text) as T;
     } catch (e) {
       if (logLabel) {
-        songloft.log.warn(`[MinaClient] ${logLabel} HTTP POST parse failed: ${String(e)}`);
+        const detail = logLabel === STATUS_LOG_LABEL ? '' : `: ${String(e)}`;
+        songloft.log.warn(`[MinaClient] ${logLabel} HTTP POST parse failed${detail}`);
       }
       return null;
     }

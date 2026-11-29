@@ -7,7 +7,7 @@
 - 本仓库是独立 Git 仓库，在父仓库工作区位于 `plugins/src/songloft-plugin-miot/`；提交到本仓库的 `main`。
 - 插件业务与排障经验维护在本文件；公共宿主、Go 后端和跨仓库通用约定见 [父仓库 AGENTS.md](https://github.com/songloft-org/songloft/blob/main/AGENTS.md)。
 - `src/player/manager.ts` 管理播放状态、自动切歌与分组目标；`src/handlers/playlist.ts` 融合 HTTP/WS 状态；`src/playback/voice_resume.ts` 负责语音打断后的恢复；`src/mina/client.ts` 管理设备云端请求、共享采样与退避。
-- `frontend/` 为 Vue + TypeScript 界面，构建到 `static/`；`plugin.json` 定义插件清单，最终产物为 `dist/miot.jsplugin.zip`，包含 QuickJS 字节码。
+- `frontend/` 为 ReactLynx + TypeScript 界面；`plugin.json` 定义插件清单，最终产物为 `dist/miot.jsplugin.zip`，包含 QuickJS 字节码。工具链 2.22.0 起自动生成带 bundle 内容版本的 `static/index.html`，`static/` 中的 icon 与 Material Icons 许可证副本为入库静态文件。
 - 本文件与 `AGENTS.en.md` 内容、结构同步。提交使用 Conventional Commits，描述尽量用中文，不添加 `Co-Authored-By`。
 - 提交信息引用本仓库 Issue 可以写 `#124`；引用父仓库 Issue 必须写完整路径，例如 `songloft-org/songloft#495`。子仓库先提交，父仓库再同步子模块指针；服务端和插件分别升级。
 
@@ -32,7 +32,7 @@ npm run build
 npm run validate
 ```
 
-Node 22 的类型擦除参数用于直接导入 TS 的测试。构建会先生成词典/节假日数据，再构建前端、打包并编译 QuickJS 字节码；`static/`、`dist/` 为忽略的构建产物。前端变更另在 `frontend/` 执行 `npm run typecheck && npm run build && npm test`。涉及宿主播放接口、Range 或定时器时，在父仓库执行相应 Go 回归测试和 `make check`。
+Node 22 的类型擦除参数用于直接导入 TS 的测试。构建会先生成词典/节假日数据，再构建前端、打包并编译 QuickJS 字节码；`static/index.html`、`dist/` 为忽略的构建产物，`static/` 中其余文件入库。前端变更另在 `frontend/` 执行 `npm run typecheck && npm run build && npm test`。涉及宿主播放接口、Range 或定时器时，在父仓库执行相应 Go 回归测试和 `make check`。
 
 ## 公共宿主 API 使用经验
 
@@ -42,6 +42,8 @@ Node 22 的类型擦除参数用于直接导入 TS 的测试。构建会先生�
 
 ## 服务端播放接口的插件侧约定
 
+- 电台转为 MP3 时，直接向音箱下发 `/play.mp3`，查询串只携带 `access_token`。此功能要求宿主提供该播放路径，续流由宿主处理。
+- 给音箱下发配置宿主的歌曲播放地址时，`access_token` 放在首位。用 `%20` 分隔可往返还原的播放选项。两个 MiNA 接口共用这一步，外链和签名地址保留原始查询串。
 - 音量均衡：设置页 `volume_normalize` → `URLBuilder.buildSongURL` 追加 `normalize=1&format=mp3`；预热下一首必须携带相同转码参数。
 - 不入库直链遇到音箱不支持的 webm/opus 等格式，使用父仓库 `/api/v1/proxy/transcode` 转码代理（`songloft-org/songloft#394`）；token 放在首个查询参数，避免设备固件错误处理 `&`。
 - 推 URL 后立即开始倒计时，会把冷启动下载/转码时间算成已听内容。插件 #61 曾出现 `dur_ms=22392/24348/22381` 的首字节等待：前 20 多秒空白，尾部也提前切掉。服务端使用实时流和预热，插件仍必须按真实设备进度校准，不能把缓存完成当成播放完成。
@@ -133,10 +135,14 @@ Node 22 的类型擦除参数用于直接导入 TS 的测试。构建会先生�
 | 父 #404、插件 #60/#87/#88/#95 | 长暂停后按剩余时间续播，seek/倍速/切歌偏移不丢失，真实归零不覆盖打断锚点 | `player_failures`、`player_status` |
 | 父 #264/#437 | 时长未知不放弃队列探测，也不凭空设置结束上限；读到设备流长后接回正常计时器 | `player_transition`、后端 seek 测试 |
 | 插件 #98 | 云端回执超时不等于设备未起播，保留假失败核验、退避重试与外部恢复兜底 | `player_failures`、`mina_status` |
-| 父 #466/#494、插件 #114 | 失败标记有 TTL；全部候选失败仍有重试；自然结束不误标、不发打断下一首的单首 TTS | `player_failures`、前端失败标记测试 |
+| 父 #466/#494、插件 #114/#145 | 自动切歌和预取跳过冷却中的歌曲。单曲循环起播失败时找下一首，熔断按不同歌曲计数。自然结束和起播失败分别上报完成和跳过。无可播候选时停播提示，跳歌时保持静默。 | `player_failures`、前端失败标记测试 |
 | 父 #408/#449、插件 #103 | 外部停止与状态误报按进度证据区分；新操作/DLNA 接管后旧任务不得推歌 | `player_failures`、`player_status` |
 | 父 #500/#503/#514 | 同设备共享查询、失败退避、控制优先；过期句柄和迟到结果不清理新定时器 | `mina_status`、`player_transition`、宿主 timer 测试 |
 | 插件 #124 复发 / MIOT-013 | 尾部 idle 不丢回拨基线；`status=2` 后 5 秒的流内回零仍立即切歌，不落入 30 秒宽限 | `player_transition` |
 | 插件 #129 | 全零 idle 不误判起播失败/外部停止；真实 404/410/5xx 仍跳歌；出现正位置或流长后恢复严格判定；整点报时仍可续播 | `player_failures`、`player_transition` |
 
 矩阵修改须与英文版同步。列出的测试文件使用 `tests/<name>.test.mjs`；父仓库与插件独立升级，验收要记录两者版本和实际包含的提交。
+
+## Lynx 前端约定
+
+原生 JSX 位于 `frontend/src/App.tsx` 与 `views/`；`page-state.tsx` 将可观察业务动作绑定到 React 生命周期。复用 `ui/native.tsx`，业务代码不调用浏览器全局对象。输入草稿不得把后台迟到渲染写回正在编辑的原生文本框。Socket 归属、认证、外链与返回交给宿主。前端须跑类型检查、测试、双产物构建及[验证记录](docs/lynx-migration.md)中的 Docker 浏览器矩阵/交互/播放器脚本。
