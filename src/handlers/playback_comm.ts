@@ -53,9 +53,9 @@ export function registerPlaybackComm(
         return { success: false, error: 'no active speaker device found' };
       }
 
-      songloft.log.info(`[PlaybackComm] play-url for account=${accountId} device=${deviceId} url=${url}`);
-      // 直接调用标准 playURL：自动读取音箱型号，适配 Music API 与 player_play_url，跳过歌词匹配
-      const ok = await minaService.playURL(accountId, deviceId, url, payload?.title, undefined, true, payload?.next_url, payload?.audio_id, payload?.next_audio_id);
+      songloft.log.info(`[PlaybackComm] play-url for account=${accountId} device=${deviceId} url=${url} extraCount=${payload?.extra_items?.length || 0}`);
+      // 直接调用标准 playURL：自动读取音箱型号，适配 Music API 与 player_play_url，跳过歌词匹配，支持 extra_items 多曲连播
+      const ok = await minaService.playURL(accountId, deviceId, url, payload?.title, undefined, true, payload?.next_url, payload?.audio_id, payload?.next_audio_id, payload?.extra_items);
       return { success: ok };
     } catch (e: any) {
       songloft.log.error(`[PlaybackComm] play-url failed: ${String(e)}`);
@@ -125,6 +125,11 @@ export function registerPlaybackComm(
 
       return {
         success: true,
+        status,
+        volume,
+        position,
+        duration,
+        audio_id,
         data: {
           status, // 1=playing, 2=paused, 0=stopped
           volume,

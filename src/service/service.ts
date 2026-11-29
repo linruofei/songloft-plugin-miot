@@ -197,7 +197,7 @@ export class MinaService {
    * 播放指定URL
    * 先暂停并停止旧播放（清理旧媒体上下文），再根据设备型号选择播放接口
    */
-  async playURL(accountId: string, deviceId: string, url: string, song?: string | PlayMetadata, current?: () => boolean, disableLyrics = false, nextUrl?: string, customAudioId?: string, nextAudioId?: string): Promise<boolean> {
+  async playURL(accountId: string, deviceId: string, url: string, song?: string | PlayMetadata, current?: () => boolean, disableLyrics = false, nextUrl?: string, customAudioId?: string, nextAudioId?: string, extraItems?: Array<{ url: string; audioId?: string }>): Promise<boolean> {
     if (current?.() === false) return false;
     this.cancelInterrupt(accountId, deviceId, current);
     const client = this.getClient(accountId);
@@ -231,7 +231,7 @@ export class MinaService {
       return await client.playByUrl(deviceId, url, hardware, disabledModels, keepLight, audioIdToUse,
         typeof song === 'string'
           ? { enabled: lyricsEnabled, songName: song || '' }
-          : { enabled: lyricsEnabled, metadata: song }, current, nextUrl, nextAudioId);
+          : { enabled: lyricsEnabled, metadata: song }, current, nextUrl, nextAudioId, extraItems);
     } catch (e) {
       songloft.log.error('[MinaService] playURL failed: ' + String(e));
       return false;
