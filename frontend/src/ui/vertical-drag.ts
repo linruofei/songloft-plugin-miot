@@ -4,7 +4,9 @@ export function volumeBounds(
   web: boolean,
 ) {
   // Native detail.y is plugin-page-relative; native boundingClientRect includes
-  // the embedding host/status-bar offset. Web clientY already matches its rect.
+  // the embedding host/status-bar offset. Web events are normalized to lynx-view
+  // local coordinates by pointerCoordinate() (see ui/pointer.ts), so its rect
+  // already matches and no root offset may be applied.
   return { top: web ? track.top : track.top - root.top, height: track.height };
 }
 export function volumeFromY(y: number, top: number, height: number) {

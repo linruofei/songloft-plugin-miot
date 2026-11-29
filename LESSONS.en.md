@@ -10,6 +10,13 @@ Include rule, scope, full owner/repo#number, failure/fix commit SHAs, actual val
 
 ## Entries
 
+### Progress-bar/slider handlers on Lynx Web must use lynx-view local coordinates, never viewport clientX
+
+- Scope: the MIoT player progress bar (`SlSlider` in `frontend/src/ui/native.tsx`) and vertical volume, on the host's Lynx Web rendering path (client loads the plugin via `main.web.bundle` from songloft v2.13.13). No issue, reported live as "clicking earlier on the progress bar jumps far ahead".
+- Evidence: `@lynx-js/web-core@0.23.1` returns lynx-view local coordinates from `boundingClientRect` (`left: rect.left - lynxViewRect.left` in `dist/client/mainthread/elementAPIs/createInvokeUIMethod.js`); events carry local `detail.x` / `event.x` / `touches[].x` alongside viewport `clientX`. The old Web branch used `@lynx-js/lynx-ui-slider@3.135.4`, whose `getMouseX` fed viewport `clientX` into a local-space rect; with the plugin frame inside the host's expanded rail (`--rail-width: 256px`) a click at 10% became about 47%, matching the observed seek 94/202, 183/202 and 101/173 offsets.
+- Rule and Done right: take local coordinates through `pointerCoordinate()` (`frontend/src/ui/pointer.ts`) on both Web and native; Web bounds use `track.left` only (no root subtraction), native keeps `track.left - root.left`. Do not reuse a third-party slider's viewport-coordinate branch on Web to save effort. Regression must include coordinate-conversion unit tests (`frontend/tests/pointer_coords.test.mjs`, with the 10%→20/200 case against the old 105/200 formula) and offset-layout assertions; verify 10%/50%/90% clicks in a real client.
+- Seen 1× (2026-11-29). Local validation: 154 of 158 frontend tests passed (the 4 failures are pre-existing chat_races cases; pristine HEAD was 151/147/4), all 1571 root tests passed, typecheck/build/validate passed. Test package 2026.11.29.2115 was uploaded and the user confirmed it works. Docker browser matrix (progress-bar click case still missing) was Not run, and native Android/Harmony sliders were not tested.
+
 ### Correlate speaker recurrence logs with the playback API and upgrade time
 
 - In [songloft-org/songloft-plugin-miot#150](https://github.com/songloft-org/songloft-plugin-miot/issues/150), the X08E received `player_play_music` commands. The speaker fetched each of two songs in full ten times within about 1.2 seconds, with HTTP 200 each time. The device reported `status=2`, and the plugin stopped playback after consecutive startup failures. The user installed `v2026.11.26.0` after those failures, and the attachment ends before any playback request on the new version.

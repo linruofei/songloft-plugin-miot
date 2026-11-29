@@ -1,11 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "@lynx-js/react";
 import { Input, TextArea } from "@lynx-js/lynx-ui-input";
-import {
-  SliderIndicator,
-  SliderRoot,
-  SliderThumb,
-  SliderTrack,
-} from "@lynx-js/lynx-ui-slider";
 import { classes, DisabledContext } from "../page-state";
 import { parseAIHeaders } from "../../../src/utils/ai_headers";
 import { iconAscent, iconPaths, iconViewBox, lynxIcons } from "./icons";
@@ -20,6 +14,7 @@ import {
   horizontalSliderValue,
 } from "./horizontal-drag";
 import { ThemeContext, CompactSettingsContext, themeColors } from "./theme";
+import { pointerCoordinate } from "./pointer";
 
 type Props = Record<string, any>;
 let selectSequence = 0;
@@ -311,58 +306,21 @@ export function SlSlider({
 }: Props) {
   const inheritedDisabled = useContext(DisabledContext);
   disabled = disabled || inheritedDisabled;
-  const native =
-    typeof SystemInfo !== "undefined" &&
-    String((SystemInfo as any).platform).toLowerCase() !== "web";
-  if (native) {
-    return (
-      <HorizontalSlider
-        modelValue={modelValue}
-        min={min}
-        max={max}
-        disabled={disabled}
-        onUpdateModelValue={onUpdateModelValue}
-        onChange={onChange}
-        onCommit={onCommit}
-        onDragStart={onDragStart}
-        aria-label={props["aria-label"]}
-      />
-    );
-  }
-  const [draft, setDraft] = useState<number | null>(null);
-  const normalize = (ratio: number) =>
-    Math.round(Number(min) + ratio * (Number(max) - Number(min)));
+  // 自定义滑块在 Web 与 native 共用：lynx-ui-slider 的 Web 分支用视口 clientX 减去
+  // lynx-view 局部 rect（web-core 的 boundingClientRect 已改为局部坐标），插件页面嵌在
+  // 宿主内容区（宽屏侧栏 256px）时整体偏右，点进度条偏前会跳到后面。
   return (
-    <SliderRoot
-      className="sl-slider"
-      value={
-        (Number(draft ?? modelValue) - Number(min)) /
-        Math.max(1, Number(max) - Number(min))
-      }
+    <HorizontalSlider
+      modelValue={modelValue}
+      min={min}
+      max={max}
       disabled={disabled}
-      step={1 / Math.max(1, Number(max) - Number(min))}
-      onDragging={(ratio: number) => {
-        if (draft === null) onDragStart?.();
-        setDraft(normalize(ratio));
-      }}
-      onValueChange={(ratio: number) => {
-        setDraft(normalize(ratio));
-      }}
-      onValueCommit={(ratio: number) => {
-        const value = normalize(ratio);
-        setDraft(null);
-        onUpdateModelValue?.(value);
-        onChange?.(value);
-        onCommit?.(value);
-      }}
-    >
-      <view className="slider-rail">
-        <SliderTrack className="slider-track">
-          <SliderIndicator className="slider-indicator" />
-          <SliderThumb className="slider-thumb" />
-        </SliderTrack>
-      </view>
-    </SliderRoot>
+      onUpdateModelValue={onUpdateModelValue}
+      onChange={onChange}
+      onCommit={onCommit}
+      onDragStart={onDragStart}
+      aria-label={props["aria-label"]}
+    />
   );
 }
 
@@ -401,15 +359,7 @@ function HorizontalSlider({
     String((SystemInfo as any).platform).toLowerCase() === "web";
   const minValue = Number(min);
   const maxValue = Number(max);
-  const pointerX = (event: any) =>
-    Number(
-      web
-        ? (event.clientX ??
-            event.touches?.[0]?.clientX ??
-            event.changedTouches?.[0]?.clientX ??
-            event.detail?.x)
-        : (event.detail?.x ?? event.touches?.[0]?.clientX),
-    );
+  const pointerX = (event: any) => pointerCoordinate(event, "x", web);
   const measure = (selector: string) =>
     new Promise<{ left: number; width: number }>((resolve, reject) =>
       lynx

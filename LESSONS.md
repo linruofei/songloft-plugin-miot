@@ -10,6 +10,13 @@
 
 ## 条目
 
+### 进度条/滑块在 Lynx Web 下必须用 lynx-view 局部坐标，不能混用视口 clientX
+
+- 范围：MIoT 播放详情页进度条（`frontend/src/ui/native.tsx` 的 `SlSlider`）与竖直音量，宿主 Lynx Web 渲染路径（客户端经 songloft v2.13.13 的 `main.web.bundle` 加载插件）。无 Issue，用户现场反馈「点偏前的进度跳到很后面」。
+- 证据：`@lynx-js/web-core@0.23.1` 的 `boundingClientRect` 返回 lynx-view 局部坐标（`dist/client/mainthread/elementAPIs/createInvokeUIMethod.js` 中 `left: rect.left - lynxViewRect.left`）；事件同时带局部 `detail.x` / `event.x` / `touches[].x` 和视口 `clientX`。旧实现 Web 分支走 `@lynx-js/lynx-ui-slider@3.135.4`，其 `getMouseX` 取视口 `clientX` 去减局部 rect；插件页嵌在宿主宽屏侧栏（`--rail-width: 256px`）后点 10% 被算成约 47%，与线上 seek 94/202、183/202、101/173 的偏移吻合。
+- 规则与 Done right：Web 与 native 统一用 `pointerCoordinate()`（`frontend/src/ui/pointer.ts`）取局部坐标；Web 的 bounds 只用 `track.left`（不再减 root），native 保持 `track.left - root.left`。不要为省事让 Web 复用第三方滑块的视口坐标分支。回归须含坐标换算单测（`frontend/tests/pointer_coords.test.mjs`，含 10%→20/200 与旧公式 105/200 对照）和偏移布局断言；真实客户端点 10%/50%/90% 验证比例。
+- Seen 1× (2026-11-29)。本地验证：前端 158 项中 154 通过（4 项 chat_races 既有失败，pristine HEAD 151/147/4 对照）、根 1571 项全过、typecheck/build/validate 通过；测试包 2026.11.29.2115 上传服务器后用户实测确认。Docker 浏览器矩阵（尚未补进度条点击用例）未跑，原生 Android/Harmony 滑块未实测。
+
 ### 按播放接口和升级时间核对音箱复发日志
 
 - [songloft-org/songloft-plugin-miot#150](https://github.com/songloft-org/songloft-plugin-miot/issues/150) 的 X08E 通过 `player_play_music` 收到指令。两首歌各在约 1.2 秒内被完整取流 10 次，HTTP 均为 200。设备回读 `status=2` 后触发起播失败熔断。`v2026.11.26.0` 安装于这些失败之后，附件截止时还没有新版的播放请求。

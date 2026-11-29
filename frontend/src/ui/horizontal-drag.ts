@@ -4,7 +4,9 @@ export function horizontalSliderBounds(
   web: boolean,
 ) {
   // Native touch detail.x is relative to the plugin page, while boundingClientRect
-  // includes the host frame offset. Web clientX already shares the rect coordinate.
+  // includes the host frame offset. Web events are normalized to lynx-view local
+  // coordinates by pointerCoordinate() (see ui/pointer.ts), so its rect already
+  // matches and no root offset may be applied.
   return { left: web ? track.left : track.left - root.left, width: track.width };
 }
 

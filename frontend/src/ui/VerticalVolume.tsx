@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "@lynx-js/react";
 import { createVerticalDrag, volumeBounds } from "./vertical-drag";
+import { pointerCoordinate } from "./pointer";
 let sequence = 0;
 export function VerticalVolume({
   value,
@@ -21,15 +22,7 @@ export function VerticalVolume({
   const web =
     typeof SystemInfo !== "undefined" &&
     String((SystemInfo as any).platform).toLowerCase() === "web";
-  const pointerY = (event: any) =>
-    Number(
-      web
-        ? (event.clientY ??
-            event.touches?.[0]?.clientY ??
-            event.changedTouches?.[0]?.clientY ??
-            event.detail?.y)
-        : (event.detail?.y ?? event.touches?.[0]?.clientY),
-    );
+  const pointerY = (event: any) => pointerCoordinate(event, "y", web);
   const measure = (selector: string) =>
     new Promise<{ top: number; height: number }>((resolve, reject) =>
       lynx

@@ -47,33 +47,47 @@ export function controls({
       const key = cursor++;
       return values[key] || (values[key] = { current: initial });
     },
+    useMemo(factory, deps) {
+      const key = cursor++,
+        old = values[key];
+      if (
+        !old ||
+        !deps ||
+        deps.some((value, i) => !Object.is(value, old.deps[i]))
+      ) {
+        values[key] = { deps, value: factory() };
+      }
+      return values[key].value;
+    },
   };
   const jsx = (type, props, key) => ({ type, props, key });
-  const source = readFileSync(
-    new URL("../src/ui/native.tsx", import.meta.url),
-    "utf8",
-  );
-  const js = ts.transpileModule(source, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2020,
-      jsx: ts.JsxEmit.ReactJSX,
-      jsxImportSource: "@lynx-js/react",
-    },
-  }).outputText;
+  const compile = (file) =>
+    ts.transpileModule(readFileSync(new URL(file, import.meta.url), "utf8"), {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2020,
+        jsx: ts.JsxEmit.ReactJSX,
+        jsxImportSource: "@lynx-js/react",
+      },
+    }).outputText;
+  const evaluate = (file, require) => {
+    const exports = {};
+    new Function("require", "exports", compile(file))(require, exports);
+    return exports;
+  };
+  const noImport = (name) => {
+    throw new Error(name);
+  };
+  const js = compile("../src/ui/native.tsx");
   const exports = {};
   new Function("require", "exports", js)((name) => {
     if (name === "@lynx-js/react") return hooks;
     if (name === "@lynx-js/react/jsx-runtime") return { jsx, jsxs: jsx };
     if (name === "@lynx-js/lynx-ui-input")
       return { Input: "input", TextArea: "textarea" };
-    if (name === "@lynx-js/lynx-ui-slider")
-      return {
-        SliderRoot: "slider",
-        SliderTrack: "track",
-        SliderIndicator: "indicator",
-        SliderThumb: "thumb",
-      };
+    if (name === "./pointer") return evaluate("../src/ui/pointer.ts", noImport);
+    if (name === "./horizontal-drag")
+      return evaluate("../src/ui/horizontal-drag.ts", noImport);
     if (name === "../page-state")
       return { classes: (values) => values.filter(Boolean).join(" ") };
     if (name === "./icons") return { iconPaths: {}, lynxIcons: {} };
@@ -82,12 +96,6 @@ export function controls({
     if (name === "./position") return { measurePopover };
     if (name === "./VerticalVolume")
       return { VerticalVolume: "vertical-volume" };
-    if (name === "./horizontal-drag")
-      return {
-        createHorizontalDrag: () => ({ cancel() {} }),
-        horizontalSliderBounds: () => ({ left: 0, width: 1 }),
-        horizontalSliderValue: () => 0,
-      };
     if (name === "@songloft/lynx-plugin-sdk")
       return { getTheme: () => "light" };
     if (name === "../runtime") return { navigation };

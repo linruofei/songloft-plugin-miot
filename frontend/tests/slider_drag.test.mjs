@@ -1,26 +1,59 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { controls } from "./native-controls-harness.mjs";
-test("drag preview survives incoming status updates and commits once on release", () => {
-  const h = controls(),
-    updates = [],
-    commits = [];
-  const props = {
-    modelValue: 20,
-    max: 100,
-    onUpdateModelValue: (v) => updates.push(v),
-    onCommit: (v) => commits.push(v),
+test("slider maps clicks to lynx-view local coordinates and commits once on release", async () => {
+  const rects = {
+    track: { left: 16, width: 600, top: 8, height: 4 },
+    root: { left: 256, top: 0 },
   };
-  let tree = h.render("SlSlider", props);
-  tree.props.onDragging(0.73);
-  tree = h.render("SlSlider", { ...props, modelValue: 25 });
-  assert.equal(tree.props.value, 0.73);
-  assert.deepEqual(updates, []);
-  tree.props.onValueCommit(0.73);
-  assert.deepEqual(updates, [73]);
-  assert.deepEqual(commits, [73]);
-  tree = h.render("SlSlider", { ...props, modelValue: 73 });
-  assert.equal(tree.props.value, 0.73);
+  globalThis.SystemInfo = { platform: "web" };
+  globalThis.lynx = {
+    createSelectorQuery: () => ({
+      select: (selector) => ({
+        invoke: ({ success }) => {
+          success(selector.includes("#miot-app") ? rects.root : rects.track);
+          return { exec() {} };
+        },
+      }),
+    }),
+  };
+  try {
+    const h = controls(),
+      updates = [],
+      commits = [],
+      starts = [];
+    const props = {
+      modelValue: 20,
+      max: 200,
+      onUpdateModelValue: (value) => updates.push(value),
+      onCommit: (value) => commits.push(value),
+      onDragStart: () => starts.push(true),
+    };
+    const slider = h.render("SlSlider", props);
+    const tree = slider.type(slider.props);
+    assert.ok(tree.props.className.includes("sl-slider"));
+    // 宽屏宿主内缩 256px：视口 clientX=332，lynx-view 局部 x=76（轨道 10%）。
+    tree.props.catchtouchstart({
+      detail: { x: 76 },
+      touches: [{ clientX: 332, x: 76 }],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    let preview = h.render("SlSlider", props);
+    preview = preview.type(preview.props);
+    const indicator = preview.props.children.props.children.props.children[0];
+    assert.equal(indicator.props.style.width, "10%");
+    assert.deepEqual(updates, []);
+    tree.props.catchtouchend({
+      detail: { x: 76 },
+      changedTouches: [{ clientX: 332, x: 76 }],
+    });
+    assert.deepEqual(updates, [20]);
+    assert.deepEqual(commits, [20]);
+    assert.deepEqual(starts, [true]);
+  } finally {
+    delete globalThis.SystemInfo;
+    delete globalThis.lynx;
+  }
 });
 test("input arriving before the focus callback still rejects a late parent echo", () => {
   const h = controls();
