@@ -175,6 +175,9 @@ export interface PlayerStatus {
   play_mode?: PlayMode;
   playlist_id?: number;
   playlist_name?: string;
+  /** 语音单曲插播中：结束后要回到的歌单（进入页面时优先选中它） */
+  interlude_return_playlist_id?: number;
+  interlude_return_playlist_name?: string;
   current_index?: number;
   current_song?: Song | null;
   device_online?: boolean;

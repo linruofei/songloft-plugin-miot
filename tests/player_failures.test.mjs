@@ -4207,9 +4207,10 @@ for (const kind of ['voice', 'hourly']) {
 }
 
 for (const mode of ['order', 'random', 'loop', 'single', 'singlePlay']) {
-  test(`standalone artist queue: matched song starts first and ${mode} controls natural completion`, async () => {
+  test(`single-song request interludes and returns to the previous queue (${mode})`, async () => {
     await withClock(async (h) => {
       const tracks = songs.map((song) => ({ ...song, artist: '周杰伦', album: '', type: 'remote' }));
+      const previous = [tracks[0], tracks[2]];
       const { manager, pushes, tts } = player({
         service: {
           getPlayState: async () => ({
@@ -4221,39 +4222,34 @@ for (const mode of ['order', 'random', 'loop', 'single', 'singlePlay']) {
           }),
         },
       });
-      const saved = {};
       manager.configManager.getDevices = async () => [{ device_id: 'speaker', play_mode: mode }];
       manager.configManager.updateDevice = async (_account, _device, patch) => Object.assign(saved, patch);
+      const saved = {};
+      assert.equal(await manager.playWithSongs(previous, 0, mode, '原队列', ''), true);
       const indexingManager = {
-        loadLibrarySongsByArtist: async (artist) => {
-          assert.equal(artist, '周杰伦');
-          return [tracks[0], tracks[1], tracks[2], tracks[1]];
+        loadLibrarySongsByArtist: async () => {
+          throw new Error('single-song request must not build an artist queue');
         },
       };
+      // 单曲点播不再接管队列：只播这一首，播完回到原队列
       assert.equal(await VoiceEngine.prototype.playStandaloneSong.call({ indexingManager }, tracks[1], manager), true);
-      assert.deepEqual(
-        manager.getSongs().map((song) => song.id),
-        [17, 16, 18],
-      );
-      assert.equal(manager.getStatus().playlist_name, '歌手: 周杰伦');
-      assert.equal(manager.getStatus().current_song.id, 17);
-      assert.equal(manager.getStatus().play_mode, mode);
-      assert.ok(pushes[0].includes('/songs/17/play'));
-      assert.equal(saved.temp_artist, '周杰伦');
-      assert.equal(saved.temp_artist_exact, true);
-      assert.equal(saved.temp_song_id, 17);
-      await h.advance(299999);
-      assert.equal(pushes.length, 1, 'must not cut the requested song short');
-      await h.advance(1);
+      assert.deepEqual(manager.getSongs().map((song) => song.id), [tracks[1].id]);
+      assert.equal(manager.getStatus().playlist_name, '点播：' + tracks[1].title);
+      assert.ok(manager.getStatus().playlist_id < 0);
+      const ret = manager.getInterludeReturn();
+      assert.equal(ret.play_mode, mode);
+      assert.ok(pushes.at(-1).includes(`/songs/${tracks[1].id}/play`));
+      await manager.advanceToNext();
+      assert.equal(manager.isInInterlude(), false);
       if (mode === 'singlePlay') {
-        assert.equal(pushes.length, 1);
-        assert.equal(manager.state, 'paused');
+        // 原队列是「播完当前曲即停」，插播结束后同样按该模式停下
+        assert.equal(manager.getStatus().state, 'stopped');
       } else {
-        assert.equal(pushes.length, 2);
-        assert.ok(pushes[1].includes(`/songs/${mode === 'single' ? 17 : 16}/play`));
+        assert.ok(ret.next_song_id > 0);
+        assert.equal(manager.getStatus().current_song.id, ret.next_song_id);
+        assert.equal(manager.getSongs().length, previous.length);
         assert.ok(manager.checkTimer !== null);
       }
-      assert.equal(manager.unplayableSongs.size, 0);
       assert.deepEqual(tts, []);
       manager.cleanup();
     });

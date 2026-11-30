@@ -411,6 +411,13 @@ export class ConversationMonitor {
   }
 
   private deferIdlePoll(dm: DeviceMonitorState): void {
+    // 用户显式设为 1 秒极速轮询时保持 1 秒间隔，不退避到 5 秒，以便说话后尽快打断小爱官方回复；
+    // 默认 2 秒及以上仍保留空闲退避（失败时统一走 deferFailedPoll 指数退避）。
+    if (this.pollInterval <= 1000) {
+      dm.idleDelayMs = this.pollInterval;
+      dm.nextPollAt = Date.now() + this.pollInterval;
+      return;
+    }
     // 用户主动设置的大间隔仍是下限，退避不能反而提高请求频率。
     const maxIdleDelayMs = Math.max(this.chatEnabled ? 2000 : 5000, this.pollInterval);
     dm.idleDelayMs = Math.min(maxIdleDelayMs, Math.max(this.pollInterval * 2, dm.idleDelayMs * 2));

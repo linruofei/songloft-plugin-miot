@@ -713,7 +713,11 @@ function selectCurrentPlaylistOnEntry(): void {
   if (state.selectedPlaylistId) return;
 
   if (state.player.current_song) {
-    const statusPlaylistId = state.player.playlist_id;
+    // 语音单曲插播中：页面跟随「插播结束后要回到的歌单」，而不是临时队列（负数 ID / 0）
+    const statusPlaylistId =
+      (state.player.interlude_return_playlist_id ?? 0) > 0
+        ? state.player.interlude_return_playlist_id
+        : state.player.playlist_id;
     const matchedById =
       statusPlaylistId === undefined
         ? undefined

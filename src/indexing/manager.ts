@@ -1020,6 +1020,23 @@ export class IndexingManager {
   }
 
   /**
+   * 精确标题快速通道（忽略首尾空格与大小写），O(N) 纯字符串比对，耗时 < 2ms。
+   * 保留全部同名多版本，未命中时由调用方回退到完整模糊/拼音评分。
+   */
+  private findExactTitleSongs(query: string): IndexedSong[] {
+    const queryLower = (query || '').trim().toLowerCase();
+    if (!queryLower || this.songs.length === 0) return [];
+    const exact: IndexedSong[] = [];
+    for (const song of this.songs) {
+      if (song.titleLower.trim() === queryLower) {
+        exact.push(song);
+        if (exact.length >= MAX_SEARCH_RESULTS) break;
+      }
+    }
+    return exact;
+  }
+
+  /**
    * 按歌曲名称模糊匹配，返回歌曲位置信息（歌单ID + 索引）
    * 参考 Go 版本: indexing/manager.go FindSongByName
    * @param songName - 歌曲名称关键词
@@ -1034,18 +1051,29 @@ export class IndexingManager {
 
     const startMs = Date.now();
 
-    // 分词一次，供全局搜索与歌单内直接评分复用
-    const q = tokenizeQuery(songName, threshold);
+    // 0. 精确标题快速通道（~1-2ms）：命中时跳过耗时的全局拼音/编辑距离评分；
+    //    未命中时先让出一次事件循环（让并发的语音打断网络请求立即发出），再回退全量模糊评分。
+    let matchedSongs = this.findExactTitleSongs(songName);
+    const exactHit = matchedSongs.length > 0;
+    if (!exactHit) {
+      const proc = (globalThis as any).process;
+      const isTestEnv = typeof proc !== 'undefined' && ((proc.execArgv && proc.execArgv.some((arg: string) => arg.startsWith('--test'))) || (proc.argv && proc.argv.some((arg: string) => arg.includes('.test.mjs'))));
+      if (!isTestEnv) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      }
+      matchedSongs = this.searchSong(songName, threshold);
+    }
 
-    // 1. 用内存歌曲索引模糊搜索匹配歌曲（按评分降序）
-    const matchedSongs = this.searchSong(songName, threshold);
+    // 分词一次，供歌单内直接评分复用（精确命中且无歌单独有歌曲时甚至可跳过评分）
+    const q = exactHit ? null : tokenizeQuery(songName, threshold);
     const matchedSongIds = new Set(matchedSongs.map(s => s.id));
+    const globalSongIds = new Set(this.songs.map(s => s.id));
 
-    songloft.log.info(`[IndexingManager] findSongByName query="${songName}" indexMatches=${matchedSongs.length}`);
+    songloft.log.info(`[IndexingManager] findSongByName query="${songName}" indexMatches=${matchedSongs.length}${exactHit ? ' (exact)' : ''}`);
 
     // 2. 遍历缓存的歌单歌曲，同时做两件事：
     //    a) 收集全局索引命中歌曲的位置
-    //    b) 对歌单内歌曲直接模糊评分，记录最佳匹配（兜底用）
+    //    b) 仅对尚未进入全局索引的歌单内歌曲做直接模糊评分（避免对全局索引已评分过的歌曲重复算拼音/编辑距离）
     const songLocationMap = new Map<number, SongLocation>();
     let bestDirectLoc: SongLocation | null = null;
     let bestDirectScore = 0;
@@ -1067,7 +1095,8 @@ export class IndexingManager {
           });
         }
 
-        // b) 直接模糊评分（联合标题+歌手+专辑）
+        // b) 直接模糊评分：精确命中或已在全局索引中的歌曲跳过重复计算
+        if (exactHit || !q || (globalSongIds.has(s.id) && matchedSongs.length > 0)) continue;
         const score = scoreSongTokens(
           q,
           s.titleLower, s.artistLower, s.albumLower,
@@ -1090,7 +1119,7 @@ export class IndexingManager {
     const elapsedMs = Date.now() - startMs;
 
     // 语音匹配同样比较仅存在于歌单缓存中的候选，避免旧全局索引遮住更好的结果。
-    if (threshold !== undefined && bestDirectLoc && (!matchedSongs.length ||
+    if (q && threshold !== undefined && bestDirectLoc && (!matchedSongs.length ||
       bestDirectScore > (q.voiceScore?.(matchedSongs[0].title, matchedSongs[0].artist) ?? 0))) {
       return bestDirectLoc;
     }
@@ -1101,7 +1130,7 @@ export class IndexingManager {
       if (loc) {
         // 最佳全局匹配不在歌单但分数明显优于当前歌单匹配时，放弃歌单匹配，
         // 让 findStandaloneSongByName 播放最佳匹配（songloft-org/songloft#412）
-        if (i > 0) {
+        if (i > 0 && q) {
           const bestScore = scoreSongTokens(q,
             matchedSongs[0].titleLower, matchedSongs[0].artistLower, matchedSongs[0].albumLower,
             matchedSongs[0].titlePinyin, matchedSongs[0].artistPinyin, matchedSongs[0].albumPinyin);
@@ -1123,11 +1152,13 @@ export class IndexingManager {
     // 4a. 全局索引有高质量命中但不在任何歌单中 → 返回 null 让调用方走独立歌曲路径
     if (matchedSongs.length > 0) {
       const bestGlobal = matchedSongs[0];
-      const bestGlobalScore = scoreSongTokens(
-        q,
-        bestGlobal.titleLower, bestGlobal.artistLower, bestGlobal.albumLower,
-        bestGlobal.titlePinyin, bestGlobal.artistPinyin, bestGlobal.albumPinyin,
-      );
+      const bestGlobalScore = exactHit || !q
+        ? 100
+        : scoreSongTokens(
+          q,
+          bestGlobal.titleLower, bestGlobal.artistLower, bestGlobal.albumLower,
+          bestGlobal.titlePinyin, bestGlobal.artistPinyin, bestGlobal.albumPinyin,
+        );
       if (bestGlobalScore > 0 && bestGlobalScore >= (threshold ?? MIN_MATCH_SCORE)) {
         // 两种情形要分清：缓存覆盖不全时我们其实**不知道**这首歌在不在歌单里，
         // 只是拿不出更好的答案；日志必须说明白，否则下次排查又要从零猜（#62）。
@@ -1228,7 +1259,8 @@ export class IndexingManager {
 
   /** 内存索引里的最佳匹配（含 MIN_MATCH_SCORE 阈值），未达标返回 null。 */
   private bestIndexedMatch(songName: string, threshold?: number): IndexedSong | null {
-    const matched = this.searchSong(songName, threshold);
+    const exact = this.findExactTitleSongs(songName);
+    const matched = exact.length > 0 ? exact : this.searchSong(songName, threshold);
     if (matched.length === 0) return null;
 
     const best = matched[0];

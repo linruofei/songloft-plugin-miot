@@ -53,6 +53,40 @@ export interface DeviceConfig {
   resume_at_ms?: number;         // 锚点对应的墙钟时刻（Date.now()），用于按经过时间外推位置
   resume_song_id?: number;       // 锚点属于哪一首；恢复时对不上就不续播，避免歌单变动后错位
   resume_seek_offset_sec?: number; // 当时那条流从歌曲第几秒开始；设备上报的流内偏移要加它才是曲内位置
+
+  // ===== 语音单曲插播（点播不接管队列）=====
+  // 单曲点播时把当前队列冻结成快照，点播曲以临时单曲队列播放，播完按下述快照回原歌单。
+  // 重载后优先恢复插播曲，再按快照返回；解析失败则丢弃插播、直接回到原歌单。
+  interlude?: string; // JSON，见 InterludePlayback
+}
+
+/**
+ * 插播挂起时保存的原队列快照（持久化部分，不含歌曲列表）。
+ *
+ * 语义（songloft-plugin-miot 单曲插播设计）：
+ * - resume_kind='playing'：插播结束后从 next_song_id 继续（被打断那首视为已消费）；
+ * - resume_kind='paused'：结束后回到 interrupted_song_id 的 paused_position_sec 继续播放；
+ * - resume_kind='stopped'：结束后按原歌单保存的进度恢复，没有进度则从 interrupted 那首开始。
+ */
+export interface InterludeReturn {
+  playlist_id: number;        // 原歌单；0 = 原队列是临时队列（重载后不可恢复，按停止处理）
+  playlist_name: string;
+  next_song_id: number;       // 原歌单下一首；0 且 next_index < 0 表示原来已播到末尾
+  next_index: number;
+  interrupted_song_id: number;
+  interrupted_index: number;
+  play_mode: PlayMode;
+  random_played: number[];    // 随机已播下标快照，恢复后接着原序列往下
+  resume_kind: 'playing' | 'paused' | 'stopped';
+  paused_position_sec: number;
+  saved_at: number;
+}
+
+/** DeviceConfig.interlude 的 JSON 结构：插播曲 + 原队列快照。 */
+export interface InterludePlayback {
+  song_id: number;
+  label: string;              // 播放器中显示的临时队列名，如「点播：海阔天空」
+  return: InterludeReturn;
 }
 
 // ===== 歌单播放进度（每播放范围 × 每歌单）=====
@@ -387,4 +421,7 @@ export interface PlayerStatus {
   duration: number;
   is_playing: boolean;
   speed: number;             // 当前播放倍速 [0.5, 2.0]，1 = 原速
+  // 插播中：当前是「点播」临时队列，播完回这个歌单；0/缺省表示不在插播
+  interlude_return_playlist_id?: number;
+  interlude_return_playlist_name?: string;
 }

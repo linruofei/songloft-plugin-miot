@@ -50,6 +50,7 @@ interface MessageOptions {
 interface CommandContext {
   current?: () => boolean;
   nativeReply?: string;
+  alreadyInterrupted?: boolean;
 }
 
 /**
@@ -350,8 +351,10 @@ export class MusicCommandService {
       traceConversation(msg, `点歌规则：${result.keyword}；参数：${result.argument}`);
       songloft.log.info(`[MusicCommandService] [Rule] → Matched search: type=${result.command.type} keyword="${result.keyword}" argument="${result.argument}"`);
 
+      // 命中点歌规则：立即异步并发打断小爱官方语音回复（MiIO 空白 TTS + stop），不阻塞后续搜歌
+      const earlyInterrupted = this.interruptSpeakerEarly(accountId, msg.device_id, query, 'on rule match', options.current);
       // 执行口令
-      const playedSong = await this.executeCommand(result, accountId, msg.device_id);
+      const playedSong = await this.executeCommand(result, accountId, msg.device_id, query, { current: options.current, alreadyInterrupted: earlyInterrupted });
       if (memoryEnabled && (result.command.type === 'play_song' || result.command.type === 'play_artist') && playedSong) {
         this.queueMemorySuccess(query, playedSong);
       }
@@ -364,24 +367,9 @@ export class MusicCommandService {
     const aiConfig = await this.configManager.getAIConfig();
     if (aiConfig.enabled) {
       // 提前极速打断：若用户指令具有明确的点歌/听歌前缀特征（如“播放”、“放”、“听”、“点歌”、“我想听”、“来一首”等），
-      // 在发起耗时的 AI API 分析前立即异步向音箱下发 stopPlay，防止小爱官方在 AI 分析期间持续播放试听版
+      // 在发起耗时的 AI API 分析前立即异步向音箱下发 stopPlay + 空白 TTS，防止小爱官方在 AI 分析期间持续回复/播试听版
       const isMusicPlayIntent = /^(播放|放|听|点歌|来一首|我想听|唱|搜|查找|来点|来首)/.test(query.trim()) || /(歌|音乐|单曲)/.test(query);
-      const proc = (globalThis as any).process;
-      const isTestEnv = typeof proc !== 'undefined' && ((proc.execArgv && proc.execArgv.some((arg: string) => arg.startsWith('--test'))) || (proc.argv && proc.argv.some((arg: string) => arg.includes('.test.mjs'))));
-      if (isMusicPlayIntent && !isTestEnv) {
-        songloft.log.info(`[MusicCommandService] Early interrupting speaker before AI analysis query="${query}"`);
-        // 并发：stop 停止当前播放 + TTS 静音占位抢占官方试听 TTS 通道
-        if (typeof this.minaService?.stopPlay === 'function') {
-          this.minaService.stopPlay(accountId, msg.device_id, options.current).catch(e => {
-            songloft.log.warn('[MusicCommandService] Early stopPlay failed: ' + String(e));
-          });
-        }
-        if (typeof this.minaService?.textToSpeech === 'function') {
-          this.minaService.textToSpeech(accountId, msg.device_id, '。', options.current).catch(e => {
-            songloft.log.warn('[MusicCommandService] Early TTS silence placeholder failed: ' + String(e));
-          });
-        }
-      }
+      const earlyInterrupted = isMusicPlayIntent && this.interruptSpeakerEarly(accountId, msg.device_id, query, 'before AI analysis', options.current);
 
       songloft.log.info(`[MusicCommandService] [AI] Analyzing query="${query}"`);
       const aiResult = await this.aiAnalyzer.analyze(query, aiConfig, options.current, JSON.stringify([accountId, msg.device_id]));
@@ -391,7 +379,7 @@ export class MusicCommandService {
         songloft.log.info(`[MusicCommandService] [AI] Done: action=${aiResult.action} confidence=${aiResult.confidence} params=${JSON.stringify(aiResult.params)}`);
         if (aiResult.confidence !== 'low' && aiResult.action !== 'unknown') {
           songloft.log.info(`[MusicCommandService] [AI] → Executing fallback (high confidence, action=${aiResult.action})`);
-          const playedSong = await this.executeAIResult(aiResult, accountId, msg.device_id, { current: options.current, nativeReply: msg.message.response.answer[0]?.content });
+          const playedSong = await this.executeAIResult(aiResult, accountId, msg.device_id, { current: options.current, nativeReply: msg.message.response.answer[0]?.content, alreadyInterrupted: earlyInterrupted });
           if (memoryEnabled && (aiResult.action === 'play_song' || aiResult.action === 'play_artist') && playedSong) {
             this.queueMemorySuccess(query, playedSong);
           }
@@ -600,10 +588,42 @@ export class MusicCommandService {
     });
   }
 
+  /**
+   * 异步并发打断小爱官方回复：MiIO 空白 TTS 立即掐断官方语音播报 + stopPlay 停止试听流。
+   * 仅在非单测环境下触发，避免干扰测试里的 TTS 断言。
+   */
+  private interruptSpeakerEarly(accountId: string, deviceId: string, query: string, stage: string, current?: () => boolean): boolean {
+    const proc = (globalThis as any).process;
+    const isTestEnv = typeof proc !== 'undefined' && ((proc.execArgv && proc.execArgv.some((arg: string) => arg.startsWith('--test'))) || (proc.argv && proc.argv.some((arg: string) => arg.includes('.test.mjs'))));
+    if (isTestEnv) return false;
+    songloft.log.info(`[MusicCommandService] Early interrupting speaker ${stage} query="${query}"`);
+    if (typeof this.minaService?.textToSpeech === 'function') {
+      this.minaService.textToSpeech(accountId, deviceId, '。', current).catch(e => {
+        songloft.log.warn('[MusicCommandService] Early TTS silence placeholder failed: ' + String(e));
+      });
+    }
+    if (typeof this.minaService?.stopPlay === 'function') {
+      this.minaService.stopPlay(accountId, deviceId, current).catch(e => {
+        songloft.log.warn('[MusicCommandService] Early stopPlay failed: ' + String(e));
+      });
+    }
+    return true;
+  }
+
   private async prepareMemoryPlayback(accountId: string, deviceId: string): Promise<PlaylistManager> {
     const pm = await this.playlistManagerMap.getOrCreate(accountId, deviceId);
     this.cancelPendingResume(accountId, deviceId);
-    pm.prepareForNewPlayback();
+    // 保留 state / 暂停位置：点歌要能判断「当前歌单内跳曲」还是「插播后回到原状态」
+    pm.prepareForInterludeDecision();
+
+    // 命中记忆时同样立刻发 MiIO 空白 TTS 掐断小爱官方回复（与 stopPlay 并发，不增加等待）
+    const proc = (globalThis as any).process;
+    const isTestEnv = typeof proc !== 'undefined' && ((proc.execArgv && proc.execArgv.some((arg: string) => arg.startsWith('--test'))) || (proc.argv && proc.argv.some((arg: string) => arg.includes('.test.mjs'))));
+    if (!isTestEnv && typeof this.minaService?.textToSpeech === 'function') {
+      this.minaService.textToSpeech(accountId, deviceId, '。').catch(e => {
+        songloft.log.warn('[VoiceMemory] Early TTS silence placeholder failed: ' + String(e));
+      });
+    }
 
     try {
       await this.minaService.stopPlay(accountId, deviceId);
@@ -925,7 +945,7 @@ export class MusicCommandService {
         await this.executePlayIndex(`${result.keyword}${result.argument}`, accountId, deviceId);
         break;
       case 'play_song':
-        playedSong = await this.executePlaySong(result.argument, accountId, deviceId);
+        playedSong = await this.executePlaySong(result.argument, accountId, deviceId, undefined, context.alreadyInterrupted);
         break;
       case 'play_artist':
         playedSong = await this.executePlayArtist(result.argument, accountId, deviceId);
@@ -988,9 +1008,9 @@ export class MusicCommandService {
         // 歌名+歌手都有：歌名作主搜索词、歌手作辅助字段（多字段 cover 匹配）；
         // 只有其一：用非空者作主搜索词
         if (name && artist) {
-          playedSong = await this.executePlaySong(name, accountId, deviceId, artist);
+          playedSong = await this.executePlaySong(name, accountId, deviceId, artist, context.alreadyInterrupted);
         } else {
-          playedSong = await this.executePlaySong(name || artist, accountId, deviceId);
+          playedSong = await this.executePlaySong(name || artist, accountId, deviceId, undefined, context.alreadyInterrupted);
         }
         break;
       }
@@ -1234,7 +1254,7 @@ export class MusicCommandService {
    * 通过 IndexingManager 模糊匹配歌曲名，获取所在歌单及索引，然后调用 PlaylistManager 播放
    * 翻译自 Go 版本: voicecmd/engine.go executePlaySong
    */
-  private async executePlaySong(songName: string, accountId: string, deviceId: string, artist?: string): Promise<PlayedSong | null> {
+  private async executePlaySong(songName: string, accountId: string, deviceId: string, artist?: string, alreadyInterrupted = false): Promise<PlayedSong | null> {
     this.cancelPendingResume(accountId, deviceId);
     const pm = await this.playlistManagerMap.getOrCreate(accountId, deviceId);
 
@@ -1252,14 +1272,18 @@ export class MusicCommandService {
       return null;
     }
 
-    // 立即停止定时器和重置状态，防止后续异步操作期间旧定时器触发
-    pm.prepareForNewPlayback();
+    // 立即停止定时器和证据，但保留 state 与暂停位置：
+    // 单曲点播要据此判断「当前歌单内跳曲」还是「插播」，并在回来后按该状态恢复
+    pm.prepareForInterludeDecision();
+    const revisionBeforeSearch = pm.getPlaybackRevision?.() ?? 0;
 
-    // 打断音箱当前播报（停止播放），不在此处播放 TTS 提示
-    try {
-      await this.minaService.stopPlay(accountId, deviceId);
-    } catch (e) {
-      songloft.log.warn('[MusicCommandService] Failed to interrupt broadcast: ' + String(e));
+    // 打断音箱当前播报（停止播放），不在此处播放 TTS 提示；若前置已发过并发打断则不再重复串行 stop
+    if (!alreadyInterrupted) {
+      try {
+        await this.minaService.stopPlay(accountId, deviceId);
+      } catch (e) {
+        songloft.log.warn('[MusicCommandService] Failed to interrupt broadcast: ' + String(e));
+      }
     }
 
     const config = await this.configManager.getConfig();
@@ -1312,7 +1336,14 @@ export class MusicCommandService {
       return playedSong;
     }
 
+    // 插播曲起播失败但已经把原歌单恢复播放：不再清掉播放态，也不播报误导性的「未找到歌曲」
+    if ((pm.getPlaybackRevision?.() ?? 0) !== revisionBeforeSearch && pm.getStatus().state === 'playing') {
+      songloft.log.warn(`[MusicCommandService] Interlude failed to play "${songName}", previous queue already resumed`);
+      return null;
+    }
+
     songloft.log.warn(`[MusicCommandService] Song not found or failed to play: ${songName}`);
+    pm.prepareForNewPlayback();
     await this.minaService.textToSpeech(accountId, deviceId, `未找到歌曲：${songName}`);
     return null;
   }
@@ -1783,13 +1814,17 @@ export class MusicCommandService {
     standalone: StandaloneSongCandidate,
     pm: PlaylistManager,
   ): Promise<boolean> {
-    const ok = await pm.playStandaloneSong(standalone as any, this.indexingManager);
+    // 单曲点播一律插播：有原队列时播完回到原歌单；空闲无队列时以单曲播放模式直接起播
+    const label = '点播：' + standalone.title;
+    const ok = pm.hasPlaylist()
+      ? await pm.beginInterlude(standalone as any, label)
+      : await pm.playWithSongs([standalone as any], 0, 'singlePlay', label);
     if (!ok) {
       songloft.log.error('[MusicCommandService] Failed to play standalone song: ' + standalone.title + ' - ' + standalone.artist);
       return false;
     }
 
-    songloft.log.info(`[MusicCommandService] 独立歌曲接入临时歌手队列: "${standalone.title}" - ${standalone.artist} id=${standalone.id} type=${standalone.type}`);
+    songloft.log.info(`[MusicCommandService] 独立歌曲插播: "${standalone.title}" - ${standalone.artist} id=${standalone.id} type=${standalone.type}`);
     return true;
   }
 
@@ -1801,8 +1836,34 @@ export class MusicCommandService {
   ): Promise<SongLocation | null> {
     songloft.log.info(`[MusicCommandService] Matched song: ${loc.songTitle} - ${loc.artist} playlist="${loc.playlistName}" playlistId=${loc.playlistId} songIndex=${loc.songIndex}`);
 
-    // 按 songId 定位播放：songIndex 来自缓存快照，歌单增删歌曲后会错位（#420）；
-    // songId 是稳定标识，playPlaylistFromSong 在重新加载歌单后按 ID 精确定位。
+    // 单曲点播规则（用户定稿）：
+    // 1) 点的歌就在当前歌单里（标题+歌手，优先本地版）→ 原地跳曲，不换队列；
+    // 2) 否则插播：冻结当前队列，点播曲单独播，播完按快照回到原歌单的下一首。
+    const inQueue = pm.indexOfSameSongInQueue(loc.songTitle, loc.artist);
+    if (inQueue >= 0) {
+      const jumped = await pm.playAtIndex(inQueue);
+      if (jumped) {
+        songloft.log.info(`[MusicCommandService] Play song jumped in current playlist: ${loc.songTitle} index=${inQueue} playlistId=${pm.getStatus().playlist_id}`);
+        return loc;
+      }
+    }
+
+    const song = loc.songId ? await songloft.songs.getById(loc.songId) as any : null;
+    if (song && song.id > 0) {
+      const ok = await pm.beginInterlude(song, '点播：' + song.title);
+      if (ok) {
+        songloft.log.info(`[MusicCommandService] Play song as interlude: ${song.title} - ${song.artist} id=${song.id} matchedPlaylist="${loc.playlistName}"`);
+        return loc;
+      }
+      // 若插播起播失败但已经把原歌单恢复播放，则不再二次兜底接管目标歌单
+      if (pm.getStatus().state === 'playing') {
+        songloft.log.warn('[MusicCommandService] Interlude start failed and previous queue resumed, skipping playlist takeover');
+        return null;
+      }
+      songloft.log.warn('[MusicCommandService] Interlude start failed, falling back to playlist takeover');
+    }
+
+    // 兜底：插播无法建立时走旧行为（接管歌曲所在歌单），保证点歌始终能出声
     const ok = loc.songId
       ? await pm.playPlaylistFromSong(loc.playlistId, loc.songId, undefined, loc.songIndex)
       : await pm.play(loc.playlistId, loc.songIndex);

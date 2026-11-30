@@ -11,7 +11,7 @@ import { hasLostDeviceMedia, isDeviceIdle, isDeviceStatusKnown } from '../playba
 import { getHostBaseUrl, callHostAPI } from '../utils/http';
 import { isDebugLog } from '../utils/debug';
 import { ALL_SONGS_PLAYLIST_NAME, isAllSongsPlaylist, loadAllSongs } from './library_playlist';
-import type { PlayState, PlayMode, PlayerStatus, DeviceTargetRef, DeviceGroup } from '../types';
+import type { PlayState, PlayMode, PlayerStatus, DeviceTargetRef, DeviceGroup, InterludeReturn, InterludePlayback } from '../types';
 
 /** 分配临时歌单唯一负数 ID（每个设备/歌手各一个，互不冲突） */
 let nextTempPlaylistId = -1;
@@ -363,6 +363,30 @@ interface PlaylistSongsResponse {
 // ===== PlaylistManager - 单设备播放管理器 =====
 
 /**
+ * 插播挂起时的完整内存快照。
+ *
+ * 比持久化的 InterludeReturn 多带队列本身：运行期插播结束时直接把这套字段装回去，
+ * 不需要重新加载歌单，临时歌手队列也能原样恢复。插件重载后内存快照丢失，只能按
+ * 持久化快照重新加载真实歌单（临时队列按停止处理）。
+ */
+interface InterludeSnapshot {
+  ret: InterludeReturn;
+  label: string;
+  songs: Song[];
+  currentIndex: number;
+  playlistId: number;
+  playMode: PlayMode;
+  randomPlayed: Set<number>;
+  tempPlaylistName: string;
+  tempArtistQuery: string;
+  tempArtistExact: boolean;
+  tempStartSongId: number;
+  streamSeekOffsetSec: number;
+  transitionOffset: number;
+  pausedPositionSec: number;
+}
+
+/**
  * PlaylistManager - 管理单个设备的歌单播放
  * 实现播放状态机、播放模式切换、定时切歌
  */
@@ -444,6 +468,8 @@ export class PlaylistManager {
   // 表现为前 20 多秒空白 + 尾部被砍）。改为先定后用：reserveNextIndex() 定一次，
   // 预热与自动切歌共用同一个结果。
   private pendingNextIndex: number = -1;
+  // 语音单曲插播：非空表示当前在「点播」临时队列里，字段是原队列的完整快照（见 InterludeSnapshot）
+  private interlude: InterludeSnapshot | null = null;
   private voiceSuspendedPosition = 0;
   private voiceSuspendedAt: number = 0; // suspendForVoiceInteraction 首次调用时间戳
   private tempPlaylistName: string = ''; // 临时歌单名称（如"歌手: 周杰伦"），playlistId < 0 时有效
@@ -596,6 +622,7 @@ export class PlaylistManager {
     isCurrent?: () => boolean;
   }): Promise<boolean> {
     if (options.isCurrent?.() === false) return false;
+    this.interlude = null;
     this.endExternalPlayback();
     this.stopCheckTimer();
     this.state = 'idle';
@@ -653,9 +680,11 @@ export class PlaylistManager {
    * 用于"播放歌手XX的歌"等场景，将跨歌单收集的歌曲作为虚拟播放列表。
    * @param artistQuery - 歌手搜索词，用于重启后恢复
    */
-  async playWithSongs(songs: Song[], startIndex: number, mode: PlayMode, label?: string, artistQuery?: string, isCurrent?: () => boolean, exactArtist?: boolean): Promise<boolean> {
+  async playWithSongs(songs: Song[], startIndex: number, mode: PlayMode, label?: string, artistQuery?: string, isCurrent?: () => boolean, exactArtist?: boolean, preserveInterlude = false): Promise<boolean> {
     if (isCurrent?.() === false) return false;
     this.endExternalPlayback();
+    // 语音插播内部换曲时保留原队列快照，其余任何队列替换都作废插播
+    if (!preserveInterlude) this.interlude = null;
     this.stopCheckTimer();
     this.state = 'idle';
     this.playStartTimeMs = 0;
@@ -813,6 +842,11 @@ export class PlaylistManager {
    */
   async stop(pushToDevice = true, isCurrent?: () => boolean): Promise<void> {
     if (isCurrent?.() === false) return;
+    // 用户/语音主动停止：丢弃待恢复队列，并还原原队列播放模式（避免把用户默认模式覆写成 singlePlay）
+    if (this.interlude) {
+      this.playMode = this.interlude.ret.play_mode;
+      this.interlude = null;
+    }
     this.invalidateInteraction();
     return this.trackPlayback(() => this.stopInternal(pushToDevice, isCurrent));
   }
@@ -853,6 +887,8 @@ export class PlaylistManager {
    */
   async next(isCurrent?: () => boolean): Promise<boolean> {
     if (isCurrent?.() === false) return false;
+    // 插播中按下一首 = 结束插播，回原歌单的下一首
+    if (this.interlude) return this.restoreInterlude('next');
     this.endExternalPlayback();
     this.stopCheckTimer();
     if (this.songs.length === 0) {
@@ -885,6 +921,8 @@ export class PlaylistManager {
    */
   async previous(isCurrent?: () => boolean): Promise<boolean> {
     if (isCurrent?.() === false) return false;
+    // 插播中按上一首 = 放弃插播曲，回原歌单的上一首
+    if (this.interlude) return this.restoreInterlude('previous');
     this.endExternalPlayback();
     this.stopCheckTimer();
     if (this.songs.length === 0) {
@@ -913,6 +951,7 @@ export class PlaylistManager {
    */
   async playAtIndex(index: number, isCurrent?: () => boolean): Promise<boolean> {
     if (isCurrent?.() === false) return false;
+    this.interlude = null;
     this.endExternalPlayback();
     this.stopCheckTimer();
     if (this.songs.length === 0) {
@@ -935,11 +974,299 @@ export class PlaylistManager {
     return ok;
   }
 
+  // ===== 语音单曲插播 =====
+
+  isInInterlude(): boolean {
+    return this.interlude !== null;
+  }
+
+  getInterludeReturn(): InterludeReturn | null {
+    return this.interlude?.ret ?? null;
+  }
+
+  /**
+   * 在当前队列里按「标题+歌手」找同一首歌，返回下标；同名多版本优先本地版。
+   * 单曲点播用它判断「点的歌就在当前歌单里」，命中则直接跳曲、不插播（也不换队列）。
+   */
+  indexOfSameSongInQueue(title: string, artist: string): number {
+    // 插播期间 this.songs 只是临时单曲队列，不能当成原歌单做原地跳曲（否则 playAtIndex 会清掉原队列快照）
+    if (this.interlude) return -1;
+    const norm = (value: string) => (value || '')
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/[\s\-_·・]+/g, '')
+      .trim();
+    const titleKey = norm(title);
+    if (!titleKey || this.songs.length === 0) return -1;
+    const artistKey = norm(artist);
+    let fallback = -1;
+    for (let i = 0; i < this.songs.length; i++) {
+      const song = this.songs[i];
+      if (norm(song.title) !== titleKey) continue;
+      if (artistKey && norm(song.artist) !== artistKey) continue;
+      if (song.type === 'local') return i;
+      if (fallback < 0) fallback = i;
+    }
+    return fallback;
+  }
+
+  /**
+   * 以单曲插播方式播放：冻结当前队列，点播曲单独成队，播完（或用户切歌）按快照恢复。
+   * 插播中再次点歌只替换插播曲，原队列快照保持不变。
+   */
+  async beginInterlude(song: Song, label: string, returnName?: string, isCurrent?: () => boolean): Promise<boolean> {
+    if (isCurrent?.() === false) return false;
+    if (this.interlude) {
+      this.interlude.label = label;
+      const replaced = await this.playWithSongs([song], 0, 'singlePlay', label, '', isCurrent, false, true);
+      if (!replaced) await this.restoreInterlude('failed');
+      return replaced;
+    }
+    const ret = this.captureInterludeReturn(returnName);
+    if (!ret) {
+      songloft.log.warn('[PlaylistManager] Interlude skipped: no current queue to return to');
+      return false;
+    }
+    this.interlude = {
+      ret,
+      label,
+      songs: this.songs.slice(),
+      currentIndex: this.currentIndex,
+      playlistId: this.playlistId,
+      playMode: this.playMode,
+      randomPlayed: new Set(this.randomPlayed),
+      tempPlaylistName: this.tempPlaylistName,
+      tempArtistQuery: this.tempArtistQuery,
+      tempArtistExact: this.tempArtistExact,
+      tempStartSongId: this.tempStartSongId,
+      streamSeekOffsetSec: this.streamSeekOffsetSec,
+      transitionOffset: this.transitionOffset,
+      pausedPositionSec: this.pausedPositionSec,
+    };
+    // 先落快照再起播：playWithSongs 内部的 persistState 要把它写进设备配置
+    const ok = await this.playWithSongs([song], 0, 'singlePlay', label, '', isCurrent, false, true);
+    if (!ok) {
+      songloft.log.warn('[PlaylistManager] Interlude failed to start, returning to previous queue');
+      await this.restoreInterlude('failed');
+      return false;
+    }
+    songloft.log.info(`[PlaylistManager] Interlude started song=${song.id} "${song.title}" returnPlaylist=${ret.playlist_id} nextSong=${ret.next_song_id} kind=${ret.resume_kind}`);
+    return true;
+  }
+
+  /**
+   * 冻结当前队列，生成原队列快照。
+   * 随机模式在这里把「回来后的下一首」摇定，恢复时直接用它（预热的也是同一首，#61）。
+   */
+  private captureInterludeReturn(returnName?: string): InterludeReturn | null {
+    const current = this.getCurrentSong();
+    if (!current || this.songs.length === 0) return null;
+    const nextIndex = this.reserveNextIndex();
+    const nextSongId = nextIndex >= 0 ? (this.songs[nextIndex]?.id ?? 0) : 0;
+    const isTemp = isTempPlaylistId(this.playlistId);
+    return {
+      playlist_id: isTemp ? 0 : this.playlistId,
+      playlist_name: isTemp ? this.tempPlaylistName : (returnName || ''),
+      next_song_id: nextSongId,
+      next_index: nextIndex,
+      interrupted_song_id: current.id,
+      interrupted_index: this.currentIndex,
+      play_mode: this.playMode,
+      random_played: Array.from(this.randomPlayed),
+      resume_kind: this.state === 'paused' ? 'paused' : this.state === 'playing' ? 'playing' : 'stopped',
+      paused_position_sec: Math.max(0, this.pausedPositionSec || 0),
+      saved_at: Date.now(),
+    };
+  }
+
+  /** 结束插播并恢复原队列；reason=failed 用于插播曲起播失败时直接回原歌单。 */
+  private async restoreInterlude(reason: 'finished' | 'next' | 'previous' | 'failed'): Promise<boolean> {
+    const snapshot = this.interlude;
+    if (!snapshot) return false;
+    this.interlude = null;
+    const ret = snapshot.ret;
+    songloft.log.info(`[PlaylistManager] Interlude end reason=${reason} returnPlaylist=${ret.playlist_id} nextSong=${ret.next_song_id} kind=${ret.resume_kind}`);
+
+    // 顺序模式原来已播到末尾：先把原队列装回内存再停止，避免停留在临时「点播」队列上
+    if (reason !== 'previous' && (reason === 'next' || ret.resume_kind !== 'paused') && ret.next_index < 0 && ret.next_song_id <= 0) {
+      if (snapshot.songs.length > 0) {
+        this.songs = snapshot.songs;
+        this.totalSongs = snapshot.songs.length;
+        this.playlistId = snapshot.playlistId;
+        this.playMode = snapshot.playMode;
+        this.currentIndex = snapshot.currentIndex;
+        this.randomPlayed = new Set(snapshot.randomPlayed);
+        this.tempPlaylistName = snapshot.tempPlaylistName;
+        this.tempArtistQuery = snapshot.tempArtistQuery;
+        this.tempArtistExact = snapshot.tempArtistExact;
+        this.tempStartSongId = snapshot.tempStartSongId;
+      } else {
+        this.playMode = ret.play_mode;
+      }
+      songloft.log.info('[PlaylistManager] Interlude finished at queue end, stopping');
+      await this.stop();
+      return false;
+    }
+
+    if (snapshot.songs.length > 0) {
+      return this.restoreInterludeFromSnapshot(snapshot, reason);
+    }
+
+    // 重载后内存队列已丢失：只有真实歌单能按 ID 重新加载
+    if (ret.playlist_id <= 0) {
+      songloft.log.warn('[PlaylistManager] Interlude return playlist is temporary and vanished on reload, stopping');
+      await this.stop();
+      return false;
+    }
+    const target = this.interludeTarget(ret, reason);
+    const ok = await this.startPlaylist(ret.playlist_id, {
+      songId: target.songId > 0 ? target.songId : undefined,
+      startIndex: target.index >= 0 ? target.index : undefined,
+      mode: ret.play_mode,
+      seekSeconds: target.seekSeconds,
+    });
+    if (ok && ret.play_mode === 'random' && Array.isArray(ret.random_played) && ret.random_played.length > 0) {
+      const restoredPlayed = new Set<number>(
+        ret.random_played.filter(i => Number.isInteger(i) && i >= 0 && i < this.songs.length),
+      );
+      if (this.currentIndex >= 0 && this.currentIndex < this.songs.length) {
+        restoredPlayed.add(this.currentIndex);
+      }
+      this.randomPlayed = restoredPlayed;
+    }
+    if (!ok) {
+      songloft.log.warn(`[PlaylistManager] Interlude restore failed playlistId=${ret.playlist_id}, stopping`);
+      await this.stop();
+    }
+    return ok;
+  }
+
+  private async restoreInterludeFromSnapshot(snapshot: InterludeSnapshot, reason: 'finished' | 'next' | 'previous' | 'failed'): Promise<boolean> {
+    const ret = snapshot.ret;
+    const target = this.interludeTarget(ret, reason);
+    this.songs = snapshot.songs;
+    this.totalSongs = snapshot.songs.length;
+    this.playlistId = snapshot.playlistId;
+    this.playMode = snapshot.playMode;
+    this.randomPlayed = new Set(snapshot.randomPlayed);
+    this.tempPlaylistName = snapshot.tempPlaylistName;
+    this.tempArtistQuery = snapshot.tempArtistQuery;
+    this.tempArtistExact = snapshot.tempArtistExact;
+    this.tempStartSongId = snapshot.tempStartSongId;
+    this.state = 'idle';
+    this.playStartTimeMs = 0;
+    this.streamSeekOffsetSec = 0;
+    this.transitionOffset = 0;
+    this.pausedPositionSec = 0;
+    this.clearPendingNextIndex();
+
+    let index = target.songId > 0 ? snapshot.songs.findIndex(song => song.id === target.songId) : -1;
+    if (index < 0) index = target.index >= 0 && target.index < snapshot.songs.length ? target.index : 0;
+    this.currentIndex = index;
+
+    const ok = await this.playCurrent({ seekSeconds: target.seekSeconds });
+    if (ok) {
+      await this.persistState(true);
+      songloft.log.info(`[PlaylistManager] Interlude returned to playlist=${this.playlistId} index=${this.currentIndex} reason=${reason}`);
+    } else {
+      songloft.log.warn('[PlaylistManager] Interlude return failed to play, stopping');
+      await this.stop();
+    }
+    return ok;
+  }
+
+  /** 插播结束后要恢复成哪首、从第几秒开始。 */
+  private interludeTarget(ret: InterludeReturn, reason: 'finished' | 'next' | 'previous' | 'failed'): { songId: number; index: number; seekSeconds: number } {
+    if (reason === 'previous') {
+      return { songId: 0, index: Math.max(0, ret.interrupted_index - 1), seekSeconds: 0 };
+    }
+    if (reason === 'next') {
+      // 用户显式按「下一首」：即使原队列原本暂停，也直接切到原歌单下一首
+      return { songId: ret.next_song_id, index: ret.next_index, seekSeconds: 0 };
+    }
+    if (ret.resume_kind === 'paused') {
+      // 暂停中点歌自然播完/失败：回到被打断那首的暂停位置继续播放
+      return { songId: ret.interrupted_song_id, index: ret.interrupted_index, seekSeconds: Math.max(0, ret.paused_position_sec) };
+    }
+    if (ret.resume_kind === 'stopped' && ret.next_song_id <= 0) {
+      return { songId: ret.interrupted_song_id, index: ret.interrupted_index, seekSeconds: 0 };
+    }
+    return { songId: ret.next_song_id, index: ret.next_index, seekSeconds: 0 };
+  }
+
+  /** 插播中要写进设备配置的 JSON；不在插播时返回空串。 */
+  private buildInterludePayload(): string {
+    if (!this.interlude) return '';
+    const song = this.getCurrentSong();
+    const payload: InterludePlayback = {
+      song_id: song?.id || 0,
+      label: this.tempPlaylistName || this.interlude.label,
+      return: this.interlude.ret,
+    };
+    return JSON.stringify(payload);
+  }
+
+  /** 插件重载后按设备配置重建插播队列（不自动播放，由 resumeAfterReload 接回位置）。 */
+  initWithInterlude(song: Song, payload: InterludePlayback): void {
+    this.resetStreamEvidence();
+    this.confirmedTailStream = null;
+    this.deadlineTailEvidence = null;
+    this.tailLoopSample = null;
+    this.songs = [song];
+    this.totalSongs = 1;
+    this.currentIndex = 0;
+    this.playlistId = this.tempId;
+    this.tempPlaylistName = payload.label || ('点播：' + song.title);
+    this.tempArtistQuery = '';
+    this.tempArtistExact = false;
+    this.tempStartSongId = 0;
+    this.playMode = 'singlePlay';
+    this.state = 'idle';
+    this.randomPlayed = new Set();
+    this.clearPendingNextIndex();
+    // songs 留空：内存已丢，结束插播时走持久化分支重新加载真实歌单
+    this.interlude = {
+      ret: payload.return,
+      label: this.tempPlaylistName,
+      songs: [],
+      currentIndex: 0,
+      playlistId: 0,
+      playMode: normalizePlayMode(payload.return.play_mode),
+      randomPlayed: new Set(),
+      tempPlaylistName: '',
+      tempArtistQuery: '',
+      tempArtistExact: false,
+      tempStartSongId: 0,
+      streamSeekOffsetSec: 0,
+      transitionOffset: 0,
+      pausedPositionSec: 0,
+    };
+  }
+
   /**
    * 设置播放模式
    */
   async setPlayMode(mode: PlayMode): Promise<void> {
     const normalizedMode = normalizePlayMode(mode);
+    // 插播中切换播放模式：同步更新原队列快照并落盘，不改动插播单曲本身的 singlePlay 行为
+    if (this.interlude) {
+      this.interlude.playMode = normalizedMode;
+      this.interlude.ret.play_mode = normalizedMode;
+      if (normalizedMode === 'random') {
+        this.interlude.randomPlayed = new Set();
+        this.interlude.ret.random_played = [];
+      }
+      try {
+        await this.configManager.updateDevice(this.accountId, this.deviceId, {
+          play_mode: normalizedMode,
+          interlude: this.buildInterludePayload(),
+        });
+      } catch (e) {
+        songloft.log.warn('[PlaylistManager] Failed to save play mode: ' + String(e));
+      }
+      songloft.log.info('[PlaylistManager] Interlude return play mode set to ' + normalizedMode);
+      return;
+    }
     this.playMode = normalizedMode;
     // 已定好的下一首是按旧模式算的，换模式后必须作废重算（如 order → random）
     this.clearPendingNextIndex();
@@ -997,7 +1324,7 @@ export class PlaylistManager {
 
     return {
       state: this.state,
-      play_mode: this.playMode,
+      play_mode: this.interlude ? this.interlude.ret.play_mode : this.playMode,
       playlist_id: this.playlistId,
       current_index: this.currentIndex,
       current_song: currentSong,
@@ -1005,6 +1332,8 @@ export class PlaylistManager {
       duration: duration,
       is_playing: this.state === 'playing',
       playlist_name: isAllSongsPlaylist(this.playlistId) ? ALL_SONGS_PLAYLIST_NAME : this.tempPlaylistName || undefined,
+      interlude_return_playlist_id: this.interlude ? this.interlude.ret.playlist_id : undefined,
+      interlude_return_playlist_name: this.interlude ? (this.interlude.ret.playlist_name || undefined) : undefined,
       speed: this.playbackSpeed,
     };
   }
@@ -1490,6 +1819,19 @@ export class PlaylistManager {
     this.playStartTimeMs = 0;
     this.pausedPositionSec = 0;
     this.streamSeekOffsetSec = 0;
+    this.clearPendingNextIndex();
+  }
+
+  /**
+   * 为语音点歌的「插播 or 跳曲」决策让路：只停旧定时器与证据，**不**清 state / 暂停位置。
+   * 这样决策失败或命中当前歌单时，都还能按打断前的 playing/paused 状态恢复。
+   */
+  prepareForInterludeDecision(): void {
+    this.stopCheckTimer();
+    this.resetStreamEvidence();
+    this.confirmedTailStream = null;
+    this.stopResumePoll();
+    this.clearVoiceSuspend();
     this.clearPendingNextIndex();
   }
 
@@ -3689,6 +4031,18 @@ export class PlaylistManager {
   private async advanceToNextInternal(deviceReplaying: boolean, afterLandingFailure: boolean): Promise<void> {
     songloft.log.info(`[PlaylistManager] ${afterLandingFailure ? 'Landing failed' : 'Song finished'}, advancing from index=${this.currentIndex}`);
 
+    // 插播曲自然结束/起播失败：按冻结的队列快照回到原歌单，不参与原歌单的切歌逻辑
+    if (this.interlude) {
+      const interludeSong = this.getCurrentSong();
+      if (!afterLandingFailure && interludeSong && interludeSong.id > 0) {
+        callHostAPI('POST', `/api/v1/songs/${interludeSong.id}/played?source=miot`, undefined, { timeoutMs: 3000 }).catch(e => {
+          songloft.log.warn('[PlaylistManager] interlude songPlayed notify failed: ' + String(e));
+        });
+      }
+      await this.restoreInterlude('finished');
+      return;
+    }
+
     if (this.onAdvanceHook && this.onAdvanceHook()) {
       songloft.log.info('[PlaylistManager] onAdvanceHook returned true, stopping playback');
       await this.stop();
@@ -3839,22 +4193,37 @@ export class PlaylistManager {
   private async persistState(rememberPlaylistMode = false, progressPositionSec?: number): Promise<void> {
     const anchor = this.buildResumeAnchor();
     if (isTempPlaylistId(this.playlistId)) {
+      const interludePayload = this.buildInterludePayload();
       try {
-        await this.configManager.updateDevice(this.accountId, this.deviceId, {
-          playlist_id: 0,
-          temp_artist: this.tempArtistQuery,
-          temp_artist_exact: this.tempArtistExact,
-          temp_song_id: this.getCurrentSong()?.id || 0,
-          temp_start_song_id: this.tempStartSongId,
-          play_mode: this.playMode,
-          // 临时歌手歌单要等索引就绪才由 restoreTempPlaylists 重建，重载续播覆盖不到它。
-          // 锚点必须清空：否则 restoreFromConfig 会拿它去续播 playlist_id 里那个**旧**歌单。
-          resume_state: '',
-          resume_position_sec: 0,
-          resume_at_ms: 0,
-          resume_song_id: 0,
-          resume_seek_offset_sec: 0,
-        });
+        await this.configManager.updateDevice(this.accountId, this.deviceId, interludePayload
+          ? {
+            playlist_id: 0,
+            temp_artist: '',
+            temp_artist_exact: false,
+            temp_song_id: 0,
+            temp_start_song_id: 0,
+            // 保留原队列播放模式，防止插播的 singlePlay 覆盖用户默认模式
+            play_mode: this.interlude ? this.interlude.ret.play_mode : this.playMode,
+            // 插播曲要能重载接回：锚点记插播曲本身，原队列快照随 interlude 一起落盘
+            ...anchor,
+            interlude: interludePayload,
+          }
+          : {
+            playlist_id: 0,
+            temp_artist: this.tempArtistQuery,
+            temp_artist_exact: this.tempArtistExact,
+            temp_song_id: this.getCurrentSong()?.id || 0,
+            temp_start_song_id: this.tempStartSongId,
+            play_mode: this.playMode,
+            // 临时歌手歌单要等索引就绪才由 restoreTempPlaylists 重建，重载续播覆盖不到它。
+            // 锚点必须清空：否则 restoreFromConfig 会拿它去续播 playlist_id 里那个**旧**歌单。
+            resume_state: '',
+            resume_position_sec: 0,
+            resume_at_ms: 0,
+            resume_song_id: 0,
+            resume_seek_offset_sec: 0,
+            interlude: '',
+          });
       } catch (e) {
         songloft.log.warn('[PlaylistManager] Failed to persist temp artist: ' + String(e));
       }
@@ -3874,6 +4243,7 @@ export class PlaylistManager {
         temp_artist_exact: false,
         temp_song_id: 0,
         temp_start_song_id: 0,
+        interlude: '',
         ...anchor,
       });
     } catch (e) {
@@ -3896,7 +4266,8 @@ export class PlaylistManager {
    */
   private async persistPlaylistProgress(mode?: PlayMode, modeOnly = false, positionOverride?: number): Promise<void> {
     const song = this.getCurrentSong();
-    if (!song || song.id <= 0 || this.playlistId <= 0) return;
+    // 插播曲属于临时队列，不能写进原歌单的进度（用户明确要求插播不污染原歌单）
+    if (!song || song.id <= 0 || this.playlistId <= 0 || this.interlude) return;
     let positionSec = positionOverride === undefined ? 0 : Math.max(0, Math.floor(positionOverride));
     if (positionOverride === undefined && this.state === 'playing') {
       positionSec = Math.max(0, Math.floor(this.getPosition()));
@@ -4324,6 +4695,32 @@ export class PlaylistManagerMap {
       if (!devCfg) return null;
       const deviceMode = normalizePlayMode(devCfg.play_mode);
       manager.initWithSongs([], 0, deviceMode, 0);
+
+      // 插播中重载：先按持久化重建插播曲队列，播完由快照回原歌单
+      if (typeof devCfg.interlude === 'string' && devCfg.interlude) {
+        try {
+          const payload = JSON.parse(devCfg.interlude) as InterludePlayback;
+          if (payload && payload.song_id > 0 && payload.return) {
+            const song = await songloft.songs.getById(payload.song_id) as unknown as Song;
+            if (song && song.id > 0) {
+              manager.initWithInterlude(song, payload);
+              const resumeState = devCfg.resume_state || '';
+              if (resumeState === 'playing' || resumeState === 'paused') {
+                return {
+                  state: resumeState,
+                  positionSec: devCfg.resume_position_sec || 0,
+                  atMs: devCfg.resume_at_ms || 0,
+                  songId: devCfg.resume_song_id || payload.song_id,
+                  seekOffsetSec: devCfg.resume_seek_offset_sec || 0,
+                };
+              }
+              return null;
+            }
+          }
+        } catch (e) {
+          songloft.log.warn('[PlaylistManagerMap] Failed to restore interlude: ' + String(e));
+        }
+      }
 
       // 检测临时歌手歌单：记录待恢复标记，等索引就绪后由 restoreTempPlaylists 完成
       const tempArtist = devCfg.temp_artist;

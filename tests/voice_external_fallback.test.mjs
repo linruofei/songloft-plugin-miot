@@ -71,6 +71,10 @@ function fixture(t, options = {}) {
     hasPlaylist: () => options.active || false,
     next: async () => { localPlays.push('next'); return true; },
     prepareForNewPlayback: () => events.push('prepare'),
+    prepareForInterludeDecision: () => events.push('prepare'),
+    indexOfSameSongInQueue: () => -1,
+    beginInterlude: async (track) => { queuePlays.push(track); events.push('interlude'); return true; },
+    getStatus: () => ({ playlist_id: 0 }),
     setAnnounceOnSongChange() { },
     getPrimary: () => ({ account_id: 'account', device_id: 'speaker' }),
     play: async (...args) => { localPlays.push(args); return true; },
@@ -269,9 +273,10 @@ for (const priority of ['local_first', 'external_first', 'parallel']) {
     await f.engine.indexingManager.waitForPlaylistCache();
     const result = await f.engine.executeCommand({ command: { type: 'play_song' }, keyword: '播放', argument: 'cctv9记录' }, 'account', 'speaker');
     assert.equal(result.songId, 1933);
-    assert.equal(f.localPlays.length, 1);
-    assert.deepEqual(f.localPlays[0].slice(0, 2), [7, 1933]);
-    assert.deepEqual(f.queuePlays, []);
+    // 单曲点播改为插播：不再接管歌单，也不会因此触发外部搜索导入
+    assert.equal(f.localPlays.length, 0);
+    assert.equal(f.queuePlays.length, 1);
+    assert.equal(f.queuePlays[0].id, 1933);
     assert.equal(f.requests.filter(r => r.url.endsWith('/songs/remote')).length, 0);
     assert.equal(f.requests.filter(r => r.url.endsWith('/search')).length, priority === 'local_first' ? 0 : 2);
     assert.deepEqual(f.speech, []);

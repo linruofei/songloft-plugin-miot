@@ -96,15 +96,16 @@ const message = timestamp_ms => ({ timestamp_ms, response: { answer: [] } });
 
 test('AI chat caps idle polling at two seconds while retaining longer user intervals and failure backoff', async () => {
   await withMonitor(async h => {
+    h.setConfig(async () => ({ conversation_poll_interval: 2 }));
     await h.monitor.start();
     h.monitor.setChatEnabled(true);
-    await h.advance(15000);
+    await h.advance(16000);
     assert.equal(h.nextDelay(), 2000);
     h.setRequest(async () => null);
     await h.advance(2000);
-    assert.equal(h.nextDelay(), 2000); // the next failure doubles the delay
-    await h.advance(2000);
     assert.equal(h.nextDelay(), 4000);
+    await h.advance(4000);
+    assert.equal(h.nextDelay(), 8000);
   });
   await withMonitor(async h => {
     h.setConfig(async () => ({ conversation_poll_interval: 10 }));
@@ -127,7 +128,7 @@ test('slow device has one request while other devices keep polling', async () =>
     assert.equal(h.calls.filter(id => id === 'b').length, 10);
     slow.resolve([]);
     await flush();
-    await h.advance(1999);
+    await h.advance(999);
     assert.equal(h.calls.filter(id => id === 'a').length, 1);
     await h.advance(1);
     assert.equal(h.calls.filter(id => id === 'a').length, 2);
@@ -187,7 +188,9 @@ for (const interval of [1, 5, 10, 30]) {
       await h.monitor.start();
       assert.equal(h.nextDelay(), interval * 1000);
       await h.advance(interval * 1000);
-      assert.equal(h.nextDelay(), Math.min(Math.max(5000, interval * 1000), interval * 2000));
+      // 1 秒极速轮询保持 1 秒不退避；其余间隔按原规则空闲退避
+      const expected = interval <= 1 ? 1000 : Math.min(Math.max(5000, interval * 1000), interval * 2000);
+      assert.equal(h.nextDelay(), expected);
     });
   });
 }
